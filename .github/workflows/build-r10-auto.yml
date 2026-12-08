@@ -1,7 +1,7 @@
 name: PT1570-R10 upstream auto build
 
 on:
-  # 每 24 小时检查一次上游 master/main；日本时间每天 03:23。
+  # 每 24 小时检查一次上游 master/main；日本时间每天 06:23。
   schedule:
     - cron: '23 21 * * *'
   # 手动运行时无论上游是否变化，都会强制重新编译。
@@ -345,7 +345,7 @@ jobs:
           done
 
           echo "R10 4GE 配置检查通过。"
-          grep -E '^(CONFIG_TARGET_DEVICE_|CONFIG_PACKAGE_(rtl9617c|kmod-rtl9617c|kmod-rtw89|luci-app-rtl9617c|luci-i18n-rtl9617c))' .config | sort
+          grep -E '^(CONFIG_TARGET_rtl9617c|CONFIG_PACKAGE_(rtl9617c|kmod-rtl9617c|kmod-rtw89|luci-app-rtl9617c|luci-i18n-rtl9617c))' .config | sort
 
       - name: Build firmware
         if: steps.check.outputs.should_build == 'true'
