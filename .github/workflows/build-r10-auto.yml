@@ -1,0 +1,463 @@
+name: PT1570-R10 upstream auto build
+
+on:
+  # 每 6 小时检查一次上游 master/main；23 分钟错开整点高峰。
+  # 日本时间约为 03:23、09:23、15:23、21:23。
+  schedule:
+    - cron: '23 */6 * * *'
+  # 手动运行时无论上游是否变化，都会强制重新编译。
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pt1570-r10-upstream-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Check upstream and build PT1570-R10 4GE
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout control repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check upstream revisions
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          MAIN_SHA="$(git ls-remote https://github.com/crysister/rtl9617c-immortalwrt.git refs/heads/master | awk 'NR==1 {print $1}')"
+          FEED_SHA="$(git ls-remote https://github.com/crysister/rtl9617c-packages.git refs/heads/main | awk 'NR==1 {print $1}')"
+
+          if [[ ! "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::无法读取 ImmortalWrt master 最新提交 SHA"
+            exit 1
+          fi
+          if [[ ! "$FEED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::无法读取 rtl9617c-packages main 最新提交 SHA"
+            exit 1
+          fi
+
+          STATE_FILE="$GITHUB_WORKSPACE/.upstream-state"
+          PREV_MAIN=""
+          PREV_FEED=""
+          PREV_CHECKED_AT="0"
+          if [[ -f "$STATE_FILE" ]]; then
+            PREV_MAIN="$(sed -n 's/^main_sha=//p' "$STATE_FILE" | head -n 1)"
+            PREV_FEED="$(sed -n 's/^feed_sha=//p' "$STATE_FILE" | head -n 1)"
+            PREV_CHECKED_AT="$(sed -n 's/^checked_at=//p' "$STATE_FILE" | head -n 1)"
+          fi
+          [[ "$PREV_CHECKED_AT" =~ ^[0-9]+$ ]] || PREV_CHECKED_AT="0"
+
+          BUILD="false"
+          HEARTBEAT="false"
+          NOW="$(date -u +%s)"
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            BUILD="true"
+            echo "手动触发：强制编译。"
+          elif [[ ! -f "$STATE_FILE" ]]; then
+            BUILD="true"
+            echo "尚无成功编译记录：执行首次编译。"
+          elif [[ "$MAIN_SHA" != "$PREV_MAIN" || "$FEED_SHA" != "$PREV_FEED" ]]; then
+            BUILD="true"
+            echo "检测到上游提交变化：执行编译。"
+          elif (( NOW - PREV_CHECKED_AT > 25 * 24 * 60 * 60 )); then
+            HEARTBEAT="true"
+            echo "上游暂未变化：只更新检查心跳，避免 GitHub 长期无仓库活动而停用定时任务。"
+          else
+            echo "两个上游均无新提交：跳过编译。"
+          fi
+
+          {
+            echo "main_sha=$MAIN_SHA"
+            echo "feed_sha=$FEED_SHA"
+            echo "main_short=${MAIN_SHA:0:8}"
+            echo "feed_short=${FEED_SHA:0:8}"
+            echo "should_build=$BUILD"
+            echo "heartbeat_only=$HEARTBEAT"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "ImmortalWrt master: $MAIN_SHA"
+          echo "rtl9617c-packages main: $FEED_SHA"
+
+      - name: Free disk space and prepare build directory
+        if: steps.check.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /usr/share/swift
+          sudo apt-get clean
+          sudo mkdir -p /mnt/build_wrt
+          sudo chown "$(id -u):$(id -g)" /mnt/build_wrt
+          df -h / /mnt
+
+      - name: Install OpenWrt and RTL9617C build dependencies
+        if: steps.check.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APT_OPTS=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          PKGS=(
+            asciidoc autoconf automake autopoint binutils bison build-essential
+            bzip2 ccache clang clang-18 cmake cpio curl device-tree-compiler flex
+            gawk gettext git g++-multilib gcc-multilib gperf help2man intltool
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev
+            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev
+            lld lld-18 llvm llvm-18 ninja-build p7zip-full patch pkgconf
+            python3 python3-docutils python3-pip python3-ply python3-pyelftools
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo
+            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
+          )
+          sudo apt-get update -y "${APT_OPTS[@]}"
+          sudo apt-get install -y --no-install-recommends "${APT_OPTS[@]}" "${PKGS[@]}"
+
+          if ! command -v rustup >/dev/null 2>&1; then
+            echo "::error::GitHub Ubuntu runner 未提供 rustup，无法为 PON OMCI 安装 Rust 目标工具链。"
+            exit 1
+          fi
+          rustup target add aarch64-unknown-linux-musl
+
+          for tool in clang-18 ld.lld-18 llvm-objcopy-18 llvm-objdump-18 cargo rustc; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "::error::缺少编译工具：$tool"
+              exit 1
+            fi
+            printf 'OK  %-22s %s\n' "$tool" "$(command -v "$tool")"
+          done
+          cargo --version
+          rustc --version
+
+      - name: Fetch the exact upstream ImmortalWrt commit
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          MAIN_SHA: ${{ steps.check.outputs.main_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC=/mnt/build_wrt/immortalwrt
+          mkdir -p "$SRC"
+          git -C "$SRC" init
+          git -C "$SRC" remote add origin https://github.com/crysister/rtl9617c-immortalwrt.git
+          git -C "$SRC" fetch --depth=1 origin "$MAIN_SHA"
+          git -C "$SRC" checkout --detach FETCH_HEAD
+          ACTUAL_SHA="$(git -C "$SRC" rev-parse HEAD)"
+          [[ "$ACTUAL_SHA" == "$MAIN_SHA" ]] || {
+            echo "::error::主源码实际检出版本与检测到的 SHA 不一致。"
+            exit 1
+          }
+          echo "主源码版本：$ACTUAL_SHA"
+
+      - name: Pin RTL9617C package feed and skip unused video feed
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          FEED_SHA: ${{ steps.check.outputs.feed_sha }}
+        working-directory: /mnt/build_wrt/immortalwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$FEED_SHA" <<'PY'
+          from pathlib import Path
+          import sys
+
+          feed_sha = sys.argv[1]
+          path = Path("feeds.conf.default")
+          lines = path.read_text(encoding="utf-8").splitlines()
+          matches = [i for i, line in enumerate(lines) if line.startswith("src-git rtl9617c ")]
+          if len(matches) != 1:
+              raise SystemExit(f"feeds.conf.default 中应有且仅有一条 rtl9617c feed，实际找到 {len(matches)} 条")
+          lines[matches[0]] = f"src-git rtl9617c https://github.com/crysister/rtl9617c-packages.git^{feed_sha}"
+
+          # 本机型不使用 video/Qt 软件源，避免引入无关依赖树。
+          for i, line in enumerate(lines):
+              if line.startswith("src-git video "):
+                  lines[i] = "# disabled for PT1570-R10 build: " + line
+          path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+          echo "RTL9617C feed pinned to: $FEED_SHA"
+
+      - name: Update feeds and fetch only required RTL9617C modules
+        if: steps.check.outputs.should_build == 'true'
+        working-directory: /mnt/build_wrt/immortalwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG="$GITHUB_WORKSPACE/feeds-build.log"
+          {
+            # scripts/feeds 默认会递归拉取 rtl9617c feed 的全部子模块。
+            # 这里仅在本次构建工作区关闭自动递归，稍后按需初始化六个模块，
+            # 以免下载 FTTR、FXS 等本设备不使用的源码。
+            if ! grep -q 'git submodule update --init --recursive --depth 1' scripts/feeds; then
+              echo "ERROR: scripts/feeds 的子模块更新逻辑与预期不符，停止以避免误拉取无关模块。"
+              exit 1
+            fi
+            sed -i 's|git submodule update --init --recursive --depth 1|true|' scripts/feeds
+            if grep -q 'git submodule update --init --recursive --depth 1' scripts/feeds; then
+              echo "ERROR: 未能关闭递归子模块更新。"
+              exit 1
+            fi
+
+            echo "STEP: update standard feeds and rtl9617c feed"
+            ./scripts/feeds update -a
+
+            ACTUAL_FEED_SHA="$(git -C feeds/rtl9617c rev-parse HEAD)"
+            EXPECTED_FEED_SHA="${{ steps.check.outputs.feed_sha }}"
+            [[ "$ACTUAL_FEED_SHA" == "$EXPECTED_FEED_SHA" ]] || {
+              echo "ERROR: rtl9617c feed 检出版本不匹配：$ACTUAL_FEED_SHA != $EXPECTED_FEED_SHA"
+              exit 1
+            }
+
+            echo "STEP: initialize only required RTL9617C submodules"
+            git -C feeds/rtl9617c submodule update --init --depth 1 -- \
+              luci-app-rtl9617c-pon \
+              rtl9617c-pon-control \
+              rtl9617c-pe-offload \
+              luci-app-rtl9617c-pe \
+              luci-app-rtl9617c-qos-v2 \
+              rtl9617c-wfo
+
+            # 第一次 update 时模块目录尚未初始化；再次更新仅重建 feed 索引，
+            # 子模块递归逻辑已关闭，因此不会拉取 FTTR/FXS。
+            echo "STEP: refresh rtl9617c feed index"
+            ./scripts/feeds update rtl9617c
+
+            echo "STEP: install feed packages"
+            ./scripts/feeds install -a
+
+            # 归一化 LuCI/RPCD 脚本权限与换行，避免某些 feed 文件无法执行。
+            chmod -R go-w feeds/luci feeds/packages 2>/dev/null || true
+            find feeds -path '*/root/usr/share/rpcd/ucode/*' -type f -exec chmod 0755 {} + 2>/dev/null || true
+            find feeds -path '*/root/usr/share/rpcd/acl.d/*.json' -type f -exec chmod 0644 {} + 2>/dev/null || true
+            find feeds -path '*/root/usr/libexec/rpcd/*' -type f -print 2>/dev/null | while IFS= read -r f; do
+              [[ "$(head -c 2 "$f" 2>/dev/null)" == '#!' ]] || continue
+              tr -d '\r' < "$f" > "$f.lf"
+              cat "$f.lf" > "$f"
+              rm -f "$f.lf"
+              chmod 0755 "$f"
+            done
+          } 2>&1 | tee "$LOG"
+
+      - name: Restore source download cache
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/cache@v6
+        with:
+          path: /mnt/build_wrt/immortalwrt/dl
+          key: ${{ runner.os }}-rtl9617c-dl-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-rtl9617c-dl-
+
+      - name: Configure PT1570-R10 4GE firmware
+        if: steps.check.outputs.should_build == 'true'
+        working-directory: /mnt/build_wrt/immortalwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > .config <<'EOF'
+          CONFIG_TARGET_rtl9617c=y
+          CONFIG_TARGET_rtl9617c_generic=y
+          CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_youhua_pt1570_r10_4ge=y
+
+          # RTL9617C 原生板级功能与硬件加速
+          CONFIG_PACKAGE_omcproxy=y
+          CONFIG_PACKAGE_rtl9617c-pon-control=y
+          CONFIG_PACKAGE_rtl9617c-pe-offload=y
+          CONFIG_PACKAGE_kmod-rtl9617c-pe=y
+          CONFIG_PACKAGE_kmod-rtl9617c-wfo=y
+          CONFIG_PACKAGE_kmod-rtw89-8852ce=y
+          CONFIG_PACKAGE_kmod-rtw89-8192xbe=y
+          CONFIG_PACKAGE_wpad-mbedtls=y
+
+          # PON / PE Web 管理，以及硬件 QoS v2 / DPI
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-ssl=y
+          CONFIG_PACKAGE_luci-proto-ppp=y
+          CONFIG_PACKAGE_luci-app-firewall=y
+          CONFIG_PACKAGE_luci-app-rtl9617c-pon=y
+          CONFIG_PACKAGE_luci-app-rtl9617c-pe=y
+          CONFIG_PACKAGE_luci-app-rtl9617c-qos-v2=y
+          CONFIG_PACKAGE_luci-i18n-rtl9617c-qos-v2-zh-cn=y
+          CONFIG_PACKAGE_tc-tiny=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
+          EOF
+
+          make defconfig
+
+          # 目标型号与关键硬件包必须全部存在；不满足就停止，不能生成错误机型固件。
+          REQUIRED=(
+            CONFIG_TARGET_rtl9617c
+            CONFIG_TARGET_rtl9617c_generic
+            CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_youhua_pt1570_r10_4ge
+            CONFIG_PACKAGE_rtl9617c-pon-control
+            CONFIG_PACKAGE_rtl9617c-pe-offload
+            CONFIG_PACKAGE_kmod-rtl9617c-pe
+            CONFIG_PACKAGE_kmod-rtl9617c-wfo
+            CONFIG_PACKAGE_kmod-rtw89-8852ce
+            CONFIG_PACKAGE_kmod-rtw89-8192xbe
+            CONFIG_PACKAGE_luci-app-rtl9617c-pon
+            CONFIG_PACKAGE_luci-app-rtl9617c-pe
+            CONFIG_PACKAGE_luci-app-rtl9617c-qos-v2
+            CONFIG_PACKAGE_kmod-rtl9617c-dpi
+          )
+          for symbol in "${REQUIRED[@]}"; do
+            if ! grep -qx "${symbol}=y" .config; then
+              echo "::error::关键配置未启用：${symbol}"
+              exit 1
+            fi
+          done
+
+          # 明确禁止把 FTTR、Tailscale、FXS 电话组件打进固件。
+          FORBIDDEN=(
+            CONFIG_PACKAGE_openwrt-fttr
+            CONFIG_PACKAGE_luci-app-fttr
+            CONFIG_PACKAGE_tailscale
+            CONFIG_PACKAGE_luci-app-tailscale-community
+            CONFIG_PACKAGE_luci-i18n-tailscale-community-zh-cn
+            CONFIG_PACKAGE_rtl9617c-fxs
+            CONFIG_PACKAGE_luci-app-rtl9617c-fxs
+            CONFIG_PACKAGE_kmod-rtl9617c-fxs
+          )
+          for symbol in "${FORBIDDEN[@]}"; do
+            if grep -qx "${symbol}=y" .config; then
+              echo "::error::检测到禁止的软件包被选中：${symbol}"
+              exit 1
+            fi
+          done
+
+          echo "R10 4GE 配置检查通过。"
+          grep -E '^(CONFIG_TARGET_DEVICE_|CONFIG_PACKAGE_(rtl9617c|kmod-rtl9617c|kmod-rtw89|luci-app-rtl9617c|luci-i18n-rtl9617c))' .config | sort
+
+      - name: Build firmware
+        if: steps.check.outputs.should_build == 'true'
+        working-directory: /mnt/build_wrt/immortalwrt
+        shell: bash
+        run: |
+          set -o pipefail
+          LOG="$GITHUB_WORKSPACE/build.log"
+          if ! make -j"$(nproc)" 2>&1 | tee "$LOG"; then
+            echo "::group::Build failure - last 120 lines"
+            tail -n 120 "$LOG"
+            echo "::endgroup::"
+            exit 1
+          fi
+
+      - name: Collect R10 ITB images and checksums
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          MAIN_SHA: ${{ steps.check.outputs.main_sha }}
+          FEED_SHA: ${{ steps.check.outputs.feed_sha }}
+        working-directory: /mnt/build_wrt/immortalwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="/mnt/build_wrt/artifact"
+          IMAGE_DIR="bin/targets/rtl9617c/generic"
+          mkdir -p "$OUT"
+
+          mapfile -t SYSUPGRADE < <(find "$IMAGE_DIR" -maxdepth 1 -type f -name '*sysupgrade.itb' -print)
+          mapfile -t RECOVERY < <(find "$IMAGE_DIR" -maxdepth 1 -type f -name '*recovery.itb' -print)
+
+          if (( ${#SYSUPGRADE[@]} == 0 )); then
+            echo "::error::没有生成 sysupgrade.itb，停止发布。"
+            find "$IMAGE_DIR" -maxdepth 1 -type f -printf '%f\n' || true
+            exit 1
+          fi
+          if (( ${#RECOVERY[@]} == 0 )); then
+            echo "::error::没有生成 recovery.itb，停止发布。"
+            find "$IMAGE_DIR" -maxdepth 1 -type f -printf '%f\n' || true
+            exit 1
+          fi
+
+          cp "${SYSUPGRADE[@]}" "${RECOVERY[@]}" "$OUT/"
+          if [[ -f "$IMAGE_DIR/sha256sums" ]]; then
+            cp "$IMAGE_DIR/sha256sums" "$OUT/"
+          fi
+          (
+            cd "$OUT"
+            sha256sum ./*.itb > SHA256SUMS-ITB.txt
+          )
+          {
+            echo "Device: Youhua PT1570-R10 4GE"
+            echo "Profile: youhua_pt1570_r10_4ge"
+            echo "ImmortalWrt commit: $MAIN_SHA"
+            echo "rtl9617c-packages commit: $FEED_SHA"
+            echo "Build time (UTC): $(date -u '+%Y-%m-%d %H:%M:%S')"
+            echo "Included: PON control, PE offload, Wi-Fi WFO, PON/PE LuCI, QoS v2/DPI"
+            echo "Excluded: FTTR, Tailscale, FXS, Factory data"
+            echo "PON mode/authentication: configure after flashing in the Web interface"
+          } > "$OUT/BUILD-INFO.txt"
+          echo "Collected images:"
+          ls -lh "$OUT"
+
+      - name: Upload firmware artifacts
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: PT1570-R10-4GE-${{ steps.check.outputs.main_short }}-${{ steps.check.outputs.feed_short }}
+          path: /mnt/build_wrt/artifact/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure() && steps.check.outputs.should_build == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: PT1570-R10-build-logs-${{ github.run_number }}
+          path: |
+            ${{ github.workspace }}/build.log
+            ${{ github.workspace }}/feeds-build.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Record successful upstream revisions
+        if: success() && steps.check.outputs.should_build == 'true'
+        env:
+          MAIN_SHA: ${{ steps.check.outputs.main_sha }}
+          FEED_SHA: ${{ steps.check.outputs.feed_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$GITHUB_WORKSPACE/.upstream-state" <<EOF
+          main_sha=$MAIN_SHA
+          feed_sha=$FEED_SHA
+          checked_at=$(date -u +%s)
+          EOF
+          git -C "$GITHUB_WORKSPACE" config user.name "github-actions[bot]"
+          git -C "$GITHUB_WORKSPACE" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$GITHUB_WORKSPACE" add .upstream-state
+          if ! git -C "$GITHUB_WORKSPACE" diff --cached --quiet; then
+            git -C "$GITHUB_WORKSPACE" commit -m "ci: record successful PT1570-R10 upstream build"
+            git -C "$GITHUB_WORKSPACE" push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+      - name: Keep scheduled checks active
+        if: success() && steps.check.outputs.heartbeat_only == 'true'
+        env:
+          MAIN_SHA: ${{ steps.check.outputs.main_sha }}
+          FEED_SHA: ${{ steps.check.outputs.feed_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$GITHUB_WORKSPACE/.upstream-state" <<EOF
+          main_sha=$MAIN_SHA
+          feed_sha=$FEED_SHA
+          checked_at=$(date -u +%s)
+          EOF
+          git -C "$GITHUB_WORKSPACE" config user.name "github-actions[bot]"
+          git -C "$GITHUB_WORKSPACE" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$GITHUB_WORKSPACE" add .upstream-state
+          if ! git -C "$GITHUB_WORKSPACE" diff --cached --quiet; then
+            git -C "$GITHUB_WORKSPACE" commit -m "ci: scheduled upstream check heartbeat"
+            git -C "$GITHUB_WORKSPACE" push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
