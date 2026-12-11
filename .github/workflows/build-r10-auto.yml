@@ -1,9 +1,9 @@
 name: PT1570-R10 upstream auto build
 
 on:
-  # 每 24 小时检查一次上游 master/main；日本时间每天 06:23。
+  # 每 24 小时检查一次上游 master/main；日本时间每天 01:23。
   schedule:
-    - cron: '23 21 * * *'
+    - cron: '23 16 * * *'
   # 手动运行时无论上游是否变化，都会强制重新编译。
   workflow_dispatch:
 
