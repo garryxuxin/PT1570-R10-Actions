@@ -1,9 +1,9 @@
 name: PT1570-R10 upstream auto build
 
 on:
-  # 每 24 小时检查一次上游 master/main；日本时间每天 01:23。
+  # 每 24 小时检查一次上游 master/main；日本时间每天 23:23。
   schedule:
-    - cron: '23 16 * * *'
+    - cron: '23 14 * * *'
   # 手动运行时无论上游是否变化，都会强制重新编译。
   workflow_dispatch:
 
@@ -30,17 +30,68 @@ jobs:
         id: check
         env:
           EVENT_NAME: ${{ github.event_name }}
+          # Authenticate GitHub REST API requests to avoid the low anonymous rate limit.
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
 
           MAIN_SHA="$(git ls-remote https://github.com/crysister/rtl9617c-immortalwrt.git refs/heads/master | awk 'NR==1 {print $1}')"
           FEED_SHA="$(git ls-remote https://github.com/crysister/rtl9617c-packages.git refs/heads/main | awk 'NR==1 {print $1}')"
+          # GitHub REST API: authenticate requests. Anonymous API calls have a
+          # much lower rate limit and can return HTTP 403; never pipe an empty
+          # response into json.load(), because that hides the real HTTP error.
+          github_release_tag() {
+            local repository="$1" response_file http_status tag
+            response_file="$(mktemp)"
+
+            if ! http_status="$(curl -sS -L --retry 5 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -o "$response_file" -w '%{http_code}' \
+              "https://api.github.com/repos/${repository}/releases/latest")"; then
+              echo "::error::请求 GitHub API 失败：${repository}/releases/latest（网络或 TLS 错误）" >&2
+              cat "$response_file" >&2 || true
+              rm -f "$response_file"
+              return 1
+            fi
+
+            if [[ "$http_status" != "200" ]]; then
+              echo "::error::GitHub API 返回 HTTP ${http_status}：${repository}/releases/latest" >&2
+              cat "$response_file" >&2 || true
+              rm -f "$response_file"
+              return 1
+            fi
+
+            if ! tag="$(python3 - "$response_file" <<'PYJSON'
+          import json
+          import sys
+
+          try:
+              with open(sys.argv[1], encoding="utf-8") as response:
+                  data = json.load(response)
+              tag = data.get("tag_name")
+              if not isinstance(tag, str) or not tag:
+                  raise ValueError("JSON 中缺少有效的 tag_name 字段")
+              print(tag)
+          except Exception as exc:
+              print(f"GitHub Release JSON 解析失败：{exc}", file=sys.stderr)
+              sys.exit(1)
+          PYJSON
+            )"; then
+              echo "::error::无法解析 GitHub Release 响应：${repository}" >&2
+              cat "$response_file" >&2 || true
+              rm -f "$response_file"
+              return 1
+            fi
+
+            rm -f "$response_file"
+            printf '%s\n' "$tag"
+          }
+
           # 只跟随 EasyTier LuCI 仓库最新的正式 Release，不追踪 main 开发分支。
-          EASYTIER_TAG="$(curl -fsSL --retry 5 --retry-delay 2 \
-            -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/EasyTier/luci-app-easytier/releases/latest | \
-            python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+          EASYTIER_TAG="$(github_release_tag "EasyTier/luci-app-easytier")"
           if [[ ! "$EASYTIER_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::EasyTier 最新正式 Release 标签格式异常：$EASYTIER_TAG"
             exit 1
@@ -52,10 +103,7 @@ jobs:
                END { if (peeled != "") print peeled; else print plain }')"
 
           # Vantage: track the latest stable release, not untagged main commits.
-          VANTAGE_TAG="$(curl -fsSL --retry 5 --retry-delay 2 \
-            -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/anothaDev/luci-theme-vantage/releases/latest | \
-            python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+          VANTAGE_TAG="$(github_release_tag "anothaDev/luci-theme-vantage")"
           if [[ ! "$VANTAGE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Vantage 最新正式 Release 标签格式异常：$VANTAGE_TAG"
             exit 1
@@ -67,10 +115,7 @@ jobs:
                END { if (peeled != "") print peeled; else print plain }')"
 
           # Corestatus: stable release provides CPU load/frequency and thermal sensors.
-          CORESTATUS_TAG="$(curl -fsSL --retry 5 --retry-delay 2 \
-            -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/Arthur97172/luci-app-corestatus/releases/latest | \
-            python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+          CORESTATUS_TAG="$(github_release_tag "Arthur97172/luci-app-corestatus")"
           if [[ ! "$CORESTATUS_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Corestatus 最新正式 Release 标签格式异常：$CORESTATUS_TAG"
             exit 1
