@@ -51,6 +51,36 @@ jobs:
               '$2 == tag "^{}" { peeled=$1 } $2 == tag { plain=$1 } \
                END { if (peeled != "") print peeled; else print plain }')"
 
+          # Vantage: track the latest stable release, not untagged main commits.
+          VANTAGE_TAG="$(curl -fsSL --retry 5 --retry-delay 2 \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/anothaDev/luci-theme-vantage/releases/latest | \
+            python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+          if [[ ! "$VANTAGE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Vantage 最新正式 Release 标签格式异常：$VANTAGE_TAG"
+            exit 1
+          fi
+          VANTAGE_SHA="$(git ls-remote https://github.com/anothaDev/luci-theme-vantage.git \
+            "refs/tags/${VANTAGE_TAG}" "refs/tags/${VANTAGE_TAG}^{}" | \
+            awk -v tag="refs/tags/${VANTAGE_TAG}" \
+              '$2 == tag "^{}" { peeled=$1 } $2 == tag { plain=$1 } \
+               END { if (peeled != "") print peeled; else print plain }')"
+
+          # Corestatus: stable release provides CPU load/frequency and thermal sensors.
+          CORESTATUS_TAG="$(curl -fsSL --retry 5 --retry-delay 2 \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/Arthur97172/luci-app-corestatus/releases/latest | \
+            python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+          if [[ ! "$CORESTATUS_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Corestatus 最新正式 Release 标签格式异常：$CORESTATUS_TAG"
+            exit 1
+          fi
+          CORESTATUS_SHA="$(git ls-remote https://github.com/Arthur97172/luci-app-corestatus.git \
+            "refs/tags/${CORESTATUS_TAG}" "refs/tags/${CORESTATUS_TAG}^{}" | \
+            awk -v tag="refs/tags/${CORESTATUS_TAG}" \
+              '$2 == tag "^{}" { peeled=$1 } $2 == tag { plain=$1 } \
+               END { if (peeled != "") print peeled; else print plain }')"
+
           if [[ ! "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::无法读取 ImmortalWrt master 最新提交 SHA"
             exit 1
@@ -63,18 +93,34 @@ jobs:
             echo "::error::无法解析 EasyTier 正式 Release $EASYTIER_TAG 对应的提交 SHA"
             exit 1
           fi
+          if [[ ! "$VANTAGE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::无法解析 Vantage 正式 Release $VANTAGE_TAG 对应的提交 SHA"
+            exit 1
+          fi
+          if [[ ! "$CORESTATUS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::无法解析 Corestatus 正式 Release $CORESTATUS_TAG 对应的提交 SHA"
+            exit 1
+          fi
 
           STATE_FILE="$GITHUB_WORKSPACE/.upstream-state"
           PREV_MAIN=""
           PREV_FEED=""
           PREV_EASYTIER=""
           PREV_EASYTIER_TAG=""
+          PREV_VANTAGE=""
+          PREV_VANTAGE_TAG=""
+          PREV_CORESTATUS=""
+          PREV_CORESTATUS_TAG=""
           PREV_CHECKED_AT="0"
           if [[ -f "$STATE_FILE" ]]; then
             PREV_MAIN="$(sed -n 's/^main_sha=//p' "$STATE_FILE" | head -n 1)"
             PREV_FEED="$(sed -n 's/^feed_sha=//p' "$STATE_FILE" | head -n 1)"
             PREV_EASYTIER="$(sed -n 's/^easytier_sha=//p' "$STATE_FILE" | head -n 1)"
             PREV_EASYTIER_TAG="$(sed -n 's/^easytier_tag=//p' "$STATE_FILE" | head -n 1)"
+            PREV_VANTAGE="$(sed -n 's/^vantage_sha=//p' "$STATE_FILE" | head -n 1)"
+            PREV_VANTAGE_TAG="$(sed -n 's/^vantage_tag=//p' "$STATE_FILE" | head -n 1)"
+            PREV_CORESTATUS="$(sed -n 's/^corestatus_sha=//p' "$STATE_FILE" | head -n 1)"
+            PREV_CORESTATUS_TAG="$(sed -n 's/^corestatus_tag=//p' "$STATE_FILE" | head -n 1)"
             PREV_CHECKED_AT="$(sed -n 's/^checked_at=//p' "$STATE_FILE" | head -n 1)"
           fi
           [[ "$PREV_CHECKED_AT" =~ ^[0-9]+$ ]] || PREV_CHECKED_AT="0"
@@ -89,14 +135,14 @@ jobs:
           elif [[ ! -f "$STATE_FILE" ]]; then
             BUILD="true"
             echo "尚无成功编译记录：执行首次编译。"
-          elif [[ "$MAIN_SHA" != "$PREV_MAIN" || "$FEED_SHA" != "$PREV_FEED" || "$EASYTIER_SHA" != "$PREV_EASYTIER" || "$EASYTIER_TAG" != "$PREV_EASYTIER_TAG" ]]; then
+          elif [[ "$MAIN_SHA" != "$PREV_MAIN" || "$FEED_SHA" != "$PREV_FEED" || "$EASYTIER_SHA" != "$PREV_EASYTIER" || "$EASYTIER_TAG" != "$PREV_EASYTIER_TAG" || "$VANTAGE_SHA" != "$PREV_VANTAGE" || "$VANTAGE_TAG" != "$PREV_VANTAGE_TAG" || "$CORESTATUS_SHA" != "$PREV_CORESTATUS" || "$CORESTATUS_TAG" != "$PREV_CORESTATUS_TAG" ]]; then
             BUILD="true"
-            echo "检测到主源码、RTL9617C Feed 或 EasyTier 正式 Release 更新：执行编译。"
+            echo "检测到 ImmortalWrt、RTL9617C Feed、EasyTier、Vantage 或 Corestatus 上游更新：执行编译。"
           elif (( NOW - PREV_CHECKED_AT > 25 * 24 * 60 * 60 )); then
             HEARTBEAT="true"
             echo "上游暂未变化：只更新检查心跳，避免 GitHub 长期无仓库活动而停用定时任务。"
           else
-            echo "三个上游均无新提交：跳过编译。"
+            echo "五个上游均无新版本：跳过编译。"
           fi
 
           {
@@ -104,10 +150,18 @@ jobs:
             echo "feed_sha=$FEED_SHA"
             echo "easytier_sha=$EASYTIER_SHA"
             echo "easytier_tag=$EASYTIER_TAG"
+            echo "vantage_sha=$VANTAGE_SHA"
+            echo "vantage_tag=$VANTAGE_TAG"
+            echo "corestatus_sha=$CORESTATUS_SHA"
+            echo "corestatus_tag=$CORESTATUS_TAG"
             echo "main_short=${MAIN_SHA:0:8}"
             echo "feed_short=${FEED_SHA:0:8}"
             echo "easytier_short=${EASYTIER_SHA:0:8}"
             echo "easytier_tag_short=$EASYTIER_TAG"
+            echo "vantage_short=${VANTAGE_SHA:0:8}"
+            echo "vantage_tag_short=$VANTAGE_TAG"
+            echo "corestatus_short=${CORESTATUS_SHA:0:8}"
+            echo "corestatus_tag_short=$CORESTATUS_TAG"
             echo "should_build=$BUILD"
             echo "heartbeat_only=$HEARTBEAT"
           } >> "$GITHUB_OUTPUT"
@@ -115,6 +169,8 @@ jobs:
           echo "ImmortalWrt master: $MAIN_SHA"
           echo "rtl9617c-packages main: $FEED_SHA"
           echo "EasyTier stable Release: $EASYTIER_TAG ($EASYTIER_SHA)"
+          echo "Vantage stable Release: $VANTAGE_TAG ($VANTAGE_SHA)"
+          echo "Corestatus stable Release: $CORESTATUS_TAG ($CORESTATUS_SHA)"
 
       - name: Free disk space and prepare build directory
         if: steps.check.outputs.should_build == 'true'
@@ -184,12 +240,16 @@ jobs:
           }
           echo "主源码版本：$ACTUAL_SHA"
 
-      - name: Pin RTL9617C package feed and skip unused video feed
+      - name: Pin RTL9617C, EasyTier and Vantage sources; add Corestatus; skip unused video feed
         if: steps.check.outputs.should_build == 'true'
         env:
           FEED_SHA: ${{ steps.check.outputs.feed_sha }}
           EASYTIER_SHA: ${{ steps.check.outputs.easytier_sha }}
           EASYTIER_TAG: ${{ steps.check.outputs.easytier_tag }}
+          VANTAGE_SHA: ${{ steps.check.outputs.vantage_sha }}
+          VANTAGE_TAG: ${{ steps.check.outputs.vantage_tag }}
+          CORESTATUS_SHA: ${{ steps.check.outputs.corestatus_sha }}
+          CORESTATUS_TAG: ${{ steps.check.outputs.corestatus_tag }}
         working-directory: /mnt/build_wrt/immortalwrt
         shell: bash
         run: |
@@ -221,6 +281,20 @@ jobs:
           else:
               lines.append(easytier_line)
 
+          # Vantage：固定到最新正式 Release 对应的源码提交，原生编译四个包（含 APS）。
+          vantage_sha = os.environ.get('VANTAGE_SHA', '')
+          vantage_tag = os.environ.get('VANTAGE_TAG', '')
+          if not vantage_sha or not vantage_tag:
+              raise SystemExit("缺少 VANTAGE_SHA 或 VANTAGE_TAG")
+          vantage_matches = [i for i, line in enumerate(lines) if line.startswith("src-git vantage ")]
+          vantage_line = f"src-git vantage https://github.com/anothaDev/luci-theme-vantage.git^{vantage_sha}"
+          if len(vantage_matches) > 1:
+              raise SystemExit(f"feeds.conf.default 中 Vantage feed 重复：{len(vantage_matches)} 条")
+          if vantage_matches:
+              lines[vantage_matches[0]] = vantage_line
+          else:
+              lines.append(vantage_line)
+
           # 本机型不使用 video/Qt 软件源，避免引入无关依赖树。
           for i, line in enumerate(lines):
               if line.startswith("src-git video "):
@@ -229,11 +303,85 @@ jobs:
           PY
           echo "RTL9617C feed pinned to: $FEED_SHA"
           echo "EasyTier stable Release pinned to: $EASYTIER_TAG ($EASYTIER_SHA)"
+          echo "Vantage stable Release pinned to: $VANTAGE_TAG ($VANTAGE_SHA)"
 
-      - name: Update feeds and fetch only required RTL9617C modules
+          CORESTATUS_DIR="package/luci-app-corestatus"
+          rm -rf "$CORESTATUS_DIR"
+          git clone --depth=1 --branch "$CORESTATUS_TAG" \
+            https://github.com/Arthur97172/luci-app-corestatus.git "$CORESTATUS_DIR"
+          ACTUAL_CORESTATUS_SHA="$(git -C "$CORESTATUS_DIR" rev-parse HEAD)"
+          [[ "$ACTUAL_CORESTATUS_SHA" == "$CORESTATUS_SHA" ]] || {
+            echo "::error::Corestatus 源码检出 SHA 不匹配。"
+            exit 1
+          }
+          echo "Corestatus stable Release pinned to: $CORESTATUS_TAG ($CORESTATUS_SHA)"
+
+          # Upstream Corestatus defaults to /opp-table, but the RTL9617C
+          # device tree names its CPU OPP table /opp-table-cpu. Preserve the
+          # upstream path and add the R10-specific path + rpcd read ACL.
+          python3 - "$CORESTATUS_DIR" <<'PYCORE'
+          from pathlib import Path
+          import re
+          import sys
+
+          root = Path(sys.argv[1])
+          js_path = root / "htdocs/luci-static/resources/view/status/include/18_corestatus.js"
+          acl_path = root / "root/usr/share/rpcd/acl.d/luci-app-corestatus.json"
+          js = js_path.read_text(encoding="utf-8")
+          pattern = re.compile(r"\treadDefaultCpuFrequency\(\) \{\n.*?\n\t\},(?=\n\n\tallCPUs:)", re.S)
+          replacement = """\treadDefaultCpuFrequency() {
+          \t\t// PT1570-R10 names its CPU OPP node "opp-table-cpu";
+          \t\t// other devices commonly use the standard "opp-table" name.
+          \t\tlet dirs = [
+          \t\t\t'/sys/firmware/devicetree/base/opp-table',
+          \t\t\t'/sys/firmware/devicetree/base/opp-table-cpu'
+          \t\t];
+
+          \t\treturn Promise.all(dirs.map(dir =>
+          \t\t\tL.resolveDefault(fs.list(dir), [])
+          \t\t)).then(entryLists => {
+          \t\t\tlet rates = [];
+          \t\t\tfor (let entries of entryLists) {
+          \t\t\t\tfor (let e of entries || []) {
+          \t\t\t\t\tlet match = /^opp-(\\d+)$/.exec(e.name);
+          \t\t\t\t\tif (match)
+          \t\t\t\t\t\trates.push(Number(match[1]));
+          \t\t\t\t}
+          \t\t\t}
+
+          \t\t\treturn rates.length
+          \t\t\t\t? this.formatFrequency(rates.reduce((a, b) => Math.max(a, b), 0))
+          \t\t\t\t: null;
+          \t\t});
+          \t},"""
+          js, count = pattern.subn(lambda _m: replacement, js)
+          if count != 1:
+              raise SystemExit(f"expected one Corestatus OPP fallback method, replaced {count}")
+          if "opp-table-cpu" not in js:
+              raise SystemExit("Corestatus JS patch did not add opp-table-cpu support")
+          js_path.write_text(js, encoding="utf-8")
+
+          acl = acl_path.read_text(encoding="utf-8")
+          old_acl = '"/sys/firmware/devicetree/base/opp-table": [ "list" ],'
+          new_acl = old_acl + '\n\t\t\t\t"/sys/firmware/devicetree/base/opp-table-cpu": [ "list" ],'
+          if acl.count(old_acl) != 1:
+              raise SystemExit("expected exactly one standard OPP-table ACL entry")
+          acl = acl.replace(old_acl, new_acl)
+          if "opp-table-cpu" not in acl:
+              raise SystemExit("Corestatus ACL patch did not add opp-table-cpu permission")
+          acl_path.write_text(acl, encoding="utf-8")
+          print("Patched Corestatus CPU-frequency fallback for RTL9617C opp-table-cpu")
+          PYCORE
+
+      - name: Update feeds; install required RTL9617C, Vantage and LuCI packages
         id: feeds
         if: steps.check.outputs.should_build == 'true'
         working-directory: /mnt/build_wrt/immortalwrt
+        env:
+          VANTAGE_SHA: ${{ steps.check.outputs.vantage_sha }}
+          VANTAGE_TAG: ${{ steps.check.outputs.vantage_tag }}
+          CORESTATUS_SHA: ${{ steps.check.outputs.corestatus_sha }}
+          CORESTATUS_TAG: ${{ steps.check.outputs.corestatus_tag }}
         shell: bash
         run: |
           set -euo pipefail
@@ -268,6 +416,36 @@ jobs:
               echo "ERROR: EasyTier feed 检出版本不匹配：$ACTUAL_EASYTIER_SHA != $EXPECTED_EASYTIER_SHA"
               exit 1
             }
+
+            ACTUAL_VANTAGE_SHA="$(git -C feeds/vantage rev-parse HEAD)"
+            [[ "$ACTUAL_VANTAGE_SHA" == "$VANTAGE_SHA" ]] || {
+              echo "ERROR: Vantage feed 检出版本不匹配：$ACTUAL_VANTAGE_SHA != $VANTAGE_SHA"
+              exit 1
+            }
+            VANTAGE_VERSION="${VANTAGE_TAG#v}"
+            VANTAGE_PKG_RELEASE=""
+            for package in luci-theme-vantage luci-app-vantage luci-app-vantage-traffic luci-app-vantage-aps; do
+              MAKEFILE="feeds/vantage/$package/Makefile"
+              [[ -f "$MAKEFILE" ]] || { echo "ERROR: 缺少 Vantage 包目录：$MAKEFILE"; exit 1; }
+              PKG_VERSION="$(sed -n 's/^PKG_VERSION:=//p' "$MAKEFILE" | head -n 1)"
+              PKG_RELEASE="$(sed -n 's/^PKG_RELEASE:=//p' "$MAKEFILE" | head -n 1)"
+              [[ "$PKG_VERSION" == "$VANTAGE_VERSION" && "$PKG_RELEASE" =~ ^[0-9]+$ ]] || {
+                echo "ERROR: $package 版本与 Release 标签不匹配：${PKG_VERSION}-r${PKG_RELEASE} != ${VANTAGE_VERSION}-r*"
+                exit 1
+              }
+              if [[ -z "$VANTAGE_PKG_RELEASE" ]]; then
+                VANTAGE_PKG_RELEASE="$PKG_RELEASE"
+              elif [[ "$PKG_RELEASE" != "$VANTAGE_PKG_RELEASE" ]]; then
+                echo "ERROR: Vantage 四个包的 PKG_RELEASE 不一致。"
+                exit 1
+              fi
+            done
+            echo "VANTAGE_VERSION=$VANTAGE_VERSION" >> "$GITHUB_ENV"
+            echo "VANTAGE_PKG_RELEASE=$VANTAGE_PKG_RELEASE" >> "$GITHUB_ENV"
+            echo "vantage_version=$VANTAGE_VERSION" >> "$GITHUB_OUTPUT"
+            echo "vantage_pkg_release=$VANTAGE_PKG_RELEASE" >> "$GITHUB_OUTPUT"
+            echo "Vantage source packages: ${VANTAGE_VERSION}-r${VANTAGE_PKG_RELEASE}"
+
             EASYTIER_VERSION="$(sed -n 's/^EASYTIER_VERSION=//p' feeds/easytier/version.mk | tail -n 1)"
             [[ "$EASYTIER_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
               echo "ERROR: EasyTier version.mk 中的版本号无效：$EASYTIER_VERSION"
@@ -305,6 +483,47 @@ jobs:
 
             echo "STEP: install EasyTier core (no embedded web console) and LuCI app"
             ./scripts/feeds install -p easytier easytier-noweb luci-app-easytier
+
+            echo "STEP: install Vantage theme, dashboard, traffic and access-point add-ons"
+            ./scripts/feeds install -p vantage \
+              luci-theme-vantage luci-app-vantage luci-app-vantage-traffic \
+              luci-app-vantage-aps
+
+            echo "STEP: verify the separately checked-out Corestatus source"
+            ACTUAL_CORESTATUS_SHA="$(git -C package/luci-app-corestatus rev-parse HEAD)"
+            [[ "$ACTUAL_CORESTATUS_SHA" == "$CORESTATUS_SHA" ]] || {
+              echo "ERROR: Corestatus source checkout mismatch: $ACTUAL_CORESTATUS_SHA != $CORESTATUS_SHA"
+              exit 1
+            }
+            CORESTATUS_VERSION="${CORESTATUS_TAG#v}"
+            CORESTATUS_PKG_VERSION="$(sed -n 's/^PKG_VERSION:=//p' package/luci-app-corestatus/Makefile | head -n 1)"
+            CORESTATUS_PKG_RELEASE="$(sed -n 's/^PKG_RELEASE:=//p' package/luci-app-corestatus/Makefile | head -n 1)"
+            [[ "$CORESTATUS_PKG_VERSION" == "$CORESTATUS_VERSION" && "$CORESTATUS_PKG_RELEASE" =~ ^[0-9]+$ ]] || {
+              echo "ERROR: Corestatus Makefile version does not match release tag: ${CORESTATUS_PKG_VERSION}-r${CORESTATUS_PKG_RELEASE} != ${CORESTATUS_VERSION}-r*"
+              exit 1
+            }
+            grep -q "opp-table-cpu" package/luci-app-corestatus/htdocs/luci-static/resources/view/status/include/18_corestatus.js || {
+              echo "ERROR: Corestatus is missing the PT1570-R10 CPU OPP fallback patch."
+              exit 1
+            }
+            grep -q 'opp-table-cpu.*list' package/luci-app-corestatus/root/usr/share/rpcd/acl.d/luci-app-corestatus.json || {
+              echo "ERROR: Corestatus rpcd ACL is missing opp-table-cpu list permission."
+              exit 1
+            }
+            echo "CORESTATUS_VERSION=$CORESTATUS_VERSION" >> "$GITHUB_ENV"
+            echo "CORESTATUS_PKG_RELEASE=$CORESTATUS_PKG_RELEASE" >> "$GITHUB_ENV"
+            echo "corestatus_version=$CORESTATUS_VERSION" >> "$GITHUB_OUTPUT"
+            echo "corestatus_pkg_release=$CORESTATUS_PKG_RELEASE" >> "$GITHUB_OUTPUT"
+            echo "Corestatus source package: ${CORESTATUS_VERSION}-r${CORESTATUS_PKG_RELEASE}"
+
+            echo "STEP: install the selected general LuCI apps and their runtime packages"
+            ./scripts/feeds install -p luci \
+              luci-app-adguardhome luci-app-nlbwmon luci-app-upnp \
+              luci-app-ddns luci-app-wol luci-app-netdata
+            ./scripts/feeds install -p packages \
+              adguardhome nlbwmon miniupnpd-nftables \
+              ddns-scripts ddns-scripts-services etherwake netdata \
+              rpcd-mod-rrdns umdns
 
             echo "STEP: install only the LuCI and Rust build dependencies"
             ./scripts/feeds install \
@@ -358,6 +577,7 @@ jobs:
 
           # PON / PE Web 管理，以及硬件 QoS v2 / DPI
           CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-mod-status=y
           CONFIG_PACKAGE_luci-ssl=y
           CONFIG_PACKAGE_luci-proto-ppp=y
           CONFIG_PACKAGE_luci-app-firewall=y
@@ -369,6 +589,50 @@ jobs:
           CONFIG_LUCI_LANG_zh_Hans=y
           CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
           CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
+
+          # CPU 实时负载/频率 + SoC 温度与温度曲线（读取内核 sysfs/thermal）
+          CONFIG_PACKAGE_luci-app-corestatus=y
+          CONFIG_PACKAGE_luci-i18n-corestatus-zh-cn=y
+          CONFIG_PACKAGE_ucode=y
+          CONFIG_PACKAGE_ucode-mod-fs=y
+
+          # RTL9617C IPTV v2：本地 IPTV 管理、HTTP 代理与组播转发选项
+          CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2=y
+          CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_RTP2HTTPD=y
+          CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_OMCPROXY=y
+          CONFIG_PACKAGE_luci-i18n-rtl9617c-iptv-v2-zh-cn=y
+
+          # 通用 LuCI 应用（不包含 OpenClash）
+          CONFIG_PACKAGE_luci-app-adguardhome=y
+          CONFIG_PACKAGE_adguardhome=y
+          CONFIG_PACKAGE_luci-app-nlbwmon=y
+          CONFIG_PACKAGE_nlbwmon=y
+          CONFIG_PACKAGE_luci-app-upnp=y
+          CONFIG_PACKAGE_miniupnpd-nftables=y
+          CONFIG_PACKAGE_luci-app-ddns=y
+          CONFIG_PACKAGE_ddns-scripts=y
+          CONFIG_PACKAGE_ddns-scripts-services=y
+          CONFIG_PACKAGE_luci-app-wol=y
+          CONFIG_PACKAGE_etherwake=y
+          CONFIG_PACKAGE_luci-app-netdata=y
+          CONFIG_PACKAGE_netdata=y
+          CONFIG_PACKAGE_rpcd-mod-rrdns=y
+          CONFIG_PACKAGE_umdns=y
+
+          # Vantage 1.3.x：主题、仪表盘、按设备流量和远端 AP 汇总插件及中文翻译
+          CONFIG_PACKAGE_luci-theme-vantage=y
+          CONFIG_PACKAGE_luci-app-vantage=y
+          CONFIG_PACKAGE_luci-app-vantage-traffic=y
+          CONFIG_PACKAGE_luci-app-vantage-aps=y
+          CONFIG_PACKAGE_luci-i18n-vantage-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-vantage-traffic-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-vantage-aps-zh-cn=y
+          CONFIG_PACKAGE_kmod-nf-conntrack=y
+          CONFIG_PACKAGE_dropbear=y
+          CONFIG_DROPBEAR_DBCLIENT=y
+          CONFIG_DROPBEAR_ED25519=y
+          CONFIG_DROPBEAR_SVR_PUBKEY_OPTIONS=y
 
           # EasyTier 远程组网：核心程序（不含独立 Web 控制台）+ LuCI 中文管理界面
           CONFIG_PACKAGE_kmod-tun=y
@@ -392,9 +656,36 @@ jobs:
             CONFIG_PACKAGE_kmod-rtl9617c-wfo
             CONFIG_PACKAGE_kmod-rtw89-8852ce
             CONFIG_PACKAGE_kmod-rtw89-8192xbe
+            CONFIG_PACKAGE_luci-mod-status
             CONFIG_PACKAGE_luci-app-rtl9617c-pon
             CONFIG_PACKAGE_luci-app-rtl9617c-pe
             CONFIG_PACKAGE_luci-app-rtl9617c-qos-v2
+            CONFIG_PACKAGE_luci-app-corestatus
+            CONFIG_PACKAGE_luci-i18n-corestatus-zh-cn
+            CONFIG_PACKAGE_ucode
+            CONFIG_PACKAGE_ucode-mod-fs
+            CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2
+            CONFIG_PACKAGE_luci-app-adguardhome
+            CONFIG_PACKAGE_luci-app-nlbwmon
+            CONFIG_PACKAGE_luci-app-upnp
+            CONFIG_PACKAGE_luci-app-ddns
+            CONFIG_PACKAGE_luci-app-wol
+            CONFIG_PACKAGE_luci-app-netdata
+            CONFIG_PACKAGE_rpcd-mod-rrdns
+            CONFIG_PACKAGE_umdns
+            CONFIG_PACKAGE_luci-theme-vantage
+            CONFIG_PACKAGE_luci-app-vantage
+            CONFIG_PACKAGE_luci-app-vantage-traffic
+            CONFIG_PACKAGE_luci-app-vantage-aps
+            CONFIG_PACKAGE_luci-i18n-vantage-zh-cn
+            CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn
+            CONFIG_PACKAGE_luci-i18n-vantage-traffic-zh-cn
+            CONFIG_PACKAGE_luci-i18n-vantage-aps-zh-cn
+            CONFIG_PACKAGE_dropbear
+            CONFIG_DROPBEAR_DBCLIENT
+            CONFIG_DROPBEAR_ED25519
+            CONFIG_DROPBEAR_SVR_PUBKEY_OPTIONS
+            CONFIG_PACKAGE_kmod-nf-conntrack
             CONFIG_PACKAGE_kmod-rtl9617c-dpi
             CONFIG_PACKAGE_kmod-tun
             CONFIG_PACKAGE_easytier-noweb
@@ -416,6 +707,9 @@ jobs:
             CONFIG_PACKAGE_tailscale
             CONFIG_PACKAGE_luci-app-tailscale-community
             CONFIG_PACKAGE_luci-i18n-tailscale-community-zh-cn
+            CONFIG_PACKAGE_luci-app-vantage-tailscale
+            CONFIG_PACKAGE_luci-app-openclash
+            CONFIG_PACKAGE_openclash
             CONFIG_PACKAGE_easytier
             CONFIG_PACKAGE_rtl9617c-fxs
             CONFIG_PACKAGE_luci-app-rtl9617c-fxs
@@ -429,7 +723,7 @@ jobs:
           done
 
           echo "R10 4GE 配置检查通过。"
-          grep -E '^(CONFIG_TARGET_rtl9617c|CONFIG_PACKAGE_(easytier|kmod-tun|luci-app-easytier|luci-i18n-easytier|luci-compat|unzip|rtl9617c|kmod-rtl9617c|kmod-rtw89|luci-app-rtl9617c|luci-i18n-rtl9617c))' .config | sort
+          grep -E '^(CONFIG_TARGET_rtl9617c|CONFIG_PACKAGE_(easytier|kmod-tun|luci-app-easytier|luci-i18n-easytier|luci-compat|unzip|rtl9617c|kmod-rtl9617c|kmod-rtw89|luci-app-rtl9617c|luci-i18n-rtl9617c|luci-app-corestatus|luci-i18n-corestatus|ucode|luci-theme-vantage|luci-app-vantage|luci-i18n-vantage|dropbear|luci-app-adguardhome|luci-app-nlbwmon|luci-app-upnp|luci-app-ddns|luci-app-wol|luci-app-netdata|rpcd-mod-rrdns|umdns))' .config | sort
 
       - name: Build firmware
         if: steps.check.outputs.should_build == 'true'
@@ -453,6 +747,14 @@ jobs:
           EASYTIER_SHA: ${{ steps.check.outputs.easytier_sha }}
           EASYTIER_TAG: ${{ steps.check.outputs.easytier_tag }}
           EASYTIER_VERSION: ${{ steps.feeds.outputs.easytier_version }}
+          VANTAGE_SHA: ${{ steps.check.outputs.vantage_sha }}
+          VANTAGE_TAG: ${{ steps.check.outputs.vantage_tag }}
+          VANTAGE_VERSION: ${{ steps.feeds.outputs.vantage_version }}
+          VANTAGE_PKG_RELEASE: ${{ steps.feeds.outputs.vantage_pkg_release }}
+          CORESTATUS_SHA: ${{ steps.check.outputs.corestatus_sha }}
+          CORESTATUS_TAG: ${{ steps.check.outputs.corestatus_tag }}
+          CORESTATUS_VERSION: ${{ steps.feeds.outputs.corestatus_version }}
+          CORESTATUS_PKG_RELEASE: ${{ steps.feeds.outputs.corestatus_pkg_release }}
         working-directory: /mnt/build_wrt/immortalwrt
         shell: bash
         run: |
@@ -476,6 +778,35 @@ jobs:
           fi
 
           cp "${SYSUPGRADE[@]}" "${RECOVERY[@]}" "$OUT/"
+
+          # 确保固件清单里确实包含 Vantage 四个原生包及 CPU/温度监控包。
+          MANIFEST="$(find "$IMAGE_DIR" -maxdepth 1 -type f -name '*.manifest' -print -quit)"
+          if [[ -n "$MANIFEST" ]]; then
+            for package in luci-theme-vantage luci-app-vantage luci-app-vantage-traffic luci-app-vantage-aps luci-app-corestatus luci-i18n-vantage-aps-zh-cn luci-i18n-corestatus-zh-cn; do
+              grep -q "^${package}[[:space:]]" "$MANIFEST" || {
+                echo "::error::固件 manifest 缺少必需软件包：$package"
+                exit 1
+              }
+            done
+          else
+            echo "::warning::上游没有生成 .manifest 文件；使用 .config 检查和单独 APK 产物进行校验。"
+          fi
+
+          # 单独收集四个 Vantage APK，包含无线光猫的 AP 汇总插件。
+          mkdir -p "$OUT/vantage-packages"
+          for package in luci-theme-vantage luci-app-vantage luci-app-vantage-traffic luci-app-vantage-aps; do
+            mapfile -t PACKAGE_FILES < <(find bin/packages -type f -name "${package}-${VANTAGE_VERSION}-r${VANTAGE_PKG_RELEASE}.apk" -print)
+            if (( ${#PACKAGE_FILES[@]} == 0 )); then
+              echo "::error::未找到原生编译生成的指定版本 APK：${package}-${VANTAGE_VERSION}-r${VANTAGE_PKG_RELEASE}.apk"
+              exit 1
+            fi
+            cp "${PACKAGE_FILES[@]}" "$OUT/vantage-packages/"
+          done
+          (
+            cd "$OUT/vantage-packages"
+            sha256sum ./*.apk > SHA256SUMS-VANTAGE.txt
+          )
+
           if [[ -f "$IMAGE_DIR/sha256sums" ]]; then
             cp "$IMAGE_DIR/sha256sums" "$OUT/"
           fi
@@ -491,19 +822,40 @@ jobs:
             echo "EasyTier/luci-app-easytier stable Release: $EASYTIER_TAG"
             echo "EasyTier package commit: $EASYTIER_SHA"
             echo "EasyTier version: $EASYTIER_VERSION"
+            echo "Vantage stable Release: $VANTAGE_TAG"
+            echo "Vantage source commit: $VANTAGE_SHA"
+            echo "Vantage packages: ${VANTAGE_VERSION}-r${VANTAGE_PKG_RELEASE} (theme, dashboard, traffic, APS)"
+            echo "Corestatus stable Release: $CORESTATUS_TAG"
+            echo "Corestatus source commit: $CORESTATUS_SHA"
+            echo "Corestatus package: ${CORESTATUS_VERSION}-r${CORESTATUS_PKG_RELEASE} (CPU load/frequency and thermal monitoring)"
+            echo "Corestatus R10 compatibility: CPU OPP fallback recognizes the RTL9617C opp-table-cpu device-tree node"
             echo "Build time (UTC): $(date -u '+%Y-%m-%d %H:%M:%S')"
-            echo "Included: PON control, PE offload, Wi-Fi WFO, PON/PE LuCI, QoS v2/DPI, EasyTier ${EASYTIER_VERSION} core (noweb) and LuCI"
-            echo "Excluded: FTTR, Tailscale, FXS driver (R10 DTS currently keeps the FXS node disabled; SLIC wiring not yet validated), Factory data; no full EasyTier web console"
+            echo "Included: PON control, PE offload, Wi-Fi WFO, CPU load/frequency and SoC temperature monitor, PON/PE/QoS v2/DPI/IPTV v2 LuCI, AdGuard Home, EasyTier, nlbwmon, UPnP, DDNS, WoL, Netdata, Vantage theme/dashboard/traffic/APS"
+            echo "Excluded: Vantage Tailscale add-on, OpenClash, FTTR, RTL9617C FXS, factory data, EasyTier embedded Web Console"
             echo "PON mode/authentication: configure after flashing in the Web interface"
           } > "$OUT/BUILD-INFO.txt"
-          echo "Collected images:"
+          echo "Collected firmware, Vantage and Corestatus packages:"
           ls -lh "$OUT"
+          ls -lh "$OUT/vantage-packages"
+
+          # 单独保存 Corestatus 主程序 APK；中文翻译仍随固件内置。
+          mkdir -p "$OUT/corestatus-packages"
+          mapfile -t CORESTATUS_APKS < <(find bin/packages -type f -name "luci-app-corestatus-${CORESTATUS_VERSION}-r${CORESTATUS_PKG_RELEASE}.apk" -print)
+          if (( ${#CORESTATUS_APKS[@]} == 0 )); then
+            echo "::error::未找到原生编译生成的 Corestatus APK：luci-app-corestatus-${CORESTATUS_VERSION}-r${CORESTATUS_PKG_RELEASE}.apk"
+            exit 1
+          fi
+          cp "${CORESTATUS_APKS[@]}" "$OUT/corestatus-packages/"
+          (
+            cd "$OUT/corestatus-packages"
+            sha256sum ./*.apk > SHA256SUMS-CORESTATUS.txt
+          )
 
       - name: Upload firmware artifacts
         if: steps.check.outputs.should_build == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: PT1570-R10-4GE-${{ steps.check.outputs.main_short }}-${{ steps.check.outputs.feed_short }}-ET${{ steps.feeds.outputs.easytier_version }}
+          name: PT1570-R10-4GE-${{ steps.check.outputs.main_short }}-${{ steps.check.outputs.feed_short }}-ET${{ steps.feeds.outputs.easytier_version }}-Vantage${{ steps.check.outputs.vantage_tag }}-Core${{ steps.check.outputs.corestatus_tag }}
           path: /mnt/build_wrt/artifact/
           if-no-files-found: error
           retention-days: 30
@@ -527,6 +879,12 @@ jobs:
           EASYTIER_SHA: ${{ steps.check.outputs.easytier_sha }}
           EASYTIER_TAG: ${{ steps.check.outputs.easytier_tag }}
           EASYTIER_VERSION: ${{ steps.feeds.outputs.easytier_version }}
+          VANTAGE_SHA: ${{ steps.check.outputs.vantage_sha }}
+          VANTAGE_TAG: ${{ steps.check.outputs.vantage_tag }}
+          VANTAGE_VERSION: ${{ steps.feeds.outputs.vantage_version }}
+          CORESTATUS_SHA: ${{ steps.check.outputs.corestatus_sha }}
+          CORESTATUS_TAG: ${{ steps.check.outputs.corestatus_tag }}
+          CORESTATUS_VERSION: ${{ steps.feeds.outputs.corestatus_version }}
         shell: bash
         run: |
           set -euo pipefail
@@ -535,6 +893,12 @@ jobs:
           feed_sha=$FEED_SHA
           easytier_sha=$EASYTIER_SHA
           easytier_tag=$EASYTIER_TAG
+          vantage_sha=$VANTAGE_SHA
+          vantage_tag=$VANTAGE_TAG
+          vantage_version=$VANTAGE_VERSION
+          corestatus_sha=$CORESTATUS_SHA
+          corestatus_tag=$CORESTATUS_TAG
+          corestatus_version=$CORESTATUS_VERSION
           easytier_version=$EASYTIER_VERSION
           checked_at=$(date -u +%s)
           EOF
@@ -553,6 +917,10 @@ jobs:
           FEED_SHA: ${{ steps.check.outputs.feed_sha }}
           EASYTIER_SHA: ${{ steps.check.outputs.easytier_sha }}
           EASYTIER_TAG: ${{ steps.check.outputs.easytier_tag }}
+          VANTAGE_SHA: ${{ steps.check.outputs.vantage_sha }}
+          VANTAGE_TAG: ${{ steps.check.outputs.vantage_tag }}
+          CORESTATUS_SHA: ${{ steps.check.outputs.corestatus_sha }}
+          CORESTATUS_TAG: ${{ steps.check.outputs.corestatus_tag }}
         shell: bash
         run: |
           set -euo pipefail
@@ -561,6 +929,10 @@ jobs:
           feed_sha=$FEED_SHA
           easytier_sha=$EASYTIER_SHA
           easytier_tag=$EASYTIER_TAG
+          vantage_sha=$VANTAGE_SHA
+          vantage_tag=$VANTAGE_TAG
+          corestatus_sha=$CORESTATUS_SHA
+          corestatus_tag=$CORESTATUS_TAG
           checked_at=$(date -u +%s)
           EOF
           git -C "$GITHUB_WORKSPACE" config user.name "github-actions[bot]"
