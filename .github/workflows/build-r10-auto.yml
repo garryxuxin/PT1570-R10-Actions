@@ -187,7 +187,7 @@ jobs:
             HEARTBEAT="true"
             echo "上游暂未变化：只更新检查心跳，避免 GitHub 长期无仓库活动而停用定时任务。"
           else
-            echo "五个上游均无新版本：跳过编译。"
+            echo "所有上游均无新版本：跳过编译。"
           fi
 
           {
@@ -418,7 +418,152 @@ jobs:
           print("Patched Corestatus CPU-frequency fallback for RTL9617C opp-table-cpu")
           PYCORE
 
-      - name: Update feeds; install required RTL9617C, Vantage and LuCI packages
+          # LuCI System -> Overview -> Architecture calls luci.getCPUInfo,
+          # which executes /sbin/cpuinfo supplied by the autocore package.
+          # The stock autocore script does not recognize rtl9617c/generic and
+          # may not find a cpufreq policy on this SoC. Install autocore and
+          # provide an R10-aware model/core/frequency fallback.
+          AUTOCORE_CPUINFO="package/emortal/autocore/files/cpuinfo"
+          [[ -f "$AUTOCORE_CPUINFO" ]] || {
+            echo "::error::autocore CPU-info script not found: $AUTOCORE_CPUINFO"
+            exit 1
+          }
+          cat > "$AUTOCORE_CPUINFO" <<'CPUI'
+          #!/bin/sh
+
+          . /etc/openwrt_release
+
+          CPUINFO_PATH="/proc/cpuinfo"
+          CPUFREQ_PATH="/sys/devices/system/cpu/cpufreq"
+          THERMAL_PATH="/sys/class/thermal"
+          DT_CPU_COMPAT="/sys/firmware/devicetree/base/cpus/cpu@0/compatible"
+
+          # ARM64 often has no "model name" field in /proc/cpuinfo.
+          cpu_arch="$(awk -F ': *' '$1 == "model name" { print $2; exit }' "$CPUINFO_PATH" 2>/dev/null)"
+          if [ -z "$cpu_arch" ]; then
+            dt_compatible=""
+            [ ! -r "$DT_CPU_COMPAT" ] || dt_compatible="$(tr '\000' ' ' < "$DT_CPU_COMPAT" 2>/dev/null)"
+            case "$dt_compatible" in
+              *arm,cortex-a55*) cpu_arch="Cortex-A55" ;;
+              *arm,cortex-a53*) cpu_arch="Cortex-A53" ;;
+              *arm,cortex-a72*) cpu_arch="Cortex-A72" ;;
+              *arm,cortex-a73*) cpu_arch="Cortex-A73" ;;
+              *arm,cortex-a76*) cpu_arch="Cortex-A76" ;;
+              *arm,cortex-a78*) cpu_arch="Cortex-A78" ;;
+            esac
+          fi
+          if [ -z "$cpu_arch" ]; then
+            cpu_arch="$(awk -F ': *' '$1 == "Processor" { print $2; exit }' "$CPUINFO_PATH" 2>/dev/null)"
+          fi
+          [ -n "$cpu_arch" ] || cpu_arch="$(uname -m 2>/dev/null || echo unknown)"
+
+          # Count present CPU devices first; fall back to /proc/cpuinfo.
+          cpu_cores=0
+          for cpu_dir in /sys/devices/system/cpu/cpu[0-9]*; do
+            [ -d "$cpu_dir" ] || continue
+            cpu_cores=$((cpu_cores + 1))
+          done
+          if [ "$cpu_cores" -eq 0 ]; then
+            cpu_cores="$(awk '/^processor[[:space:]]*:/ { n++ } END { print n+0 }' "$CPUINFO_PATH" 2>/dev/null)"
+          fi
+          [ "$cpu_cores" -gt 0 ] 2>/dev/null || cpu_cores="?"
+
+          # Return a sampled current frequency where the kernel exports one.
+          # cpufreq sysfs values are normally kHz, but tolerate Hz and MHz too.
+          format_frequency() {
+            awk -v f="$1" 'BEGIN {
+              if (f >= 100000000) printf "%.0fMHz", f / 1000000;
+              else if (f >= 10000) printf "%.0fMHz", f / 1000;
+              else printf "%.0fMHz", f;
+            }'
+          }
+
+          cpu_freq=""
+          case "$DISTRIB_TARGET" in
+            rtl9617c/*)
+              for freq_file in \
+                "$CPUFREQ_PATH"/policy*/cpuinfo_cur_freq \
+                "$CPUFREQ_PATH"/policy*/scaling_cur_freq \
+                /sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_cur_freq \
+                /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq; do
+                [ -r "$freq_file" ] || continue
+                freq_value="$(cat "$freq_file" 2>/dev/null)"
+                case "$freq_value" in ''|*[!0-9]*) continue ;; esac
+                if [ "$freq_value" -gt 0 ]; then
+                  cpu_freq="$(format_frequency "$freq_value")"
+                  break
+                fi
+              done
+
+              # This target's DT exposes OPPs as opp-table-cpu. If the kernel
+              # does not export a live cpufreq reading, show the supported
+              # maximum explicitly as a maximum, never as a live frequency.
+              if [ -z "$cpu_freq" ]; then
+                max_freq=""
+                for freq_file in \
+                  "$CPUFREQ_PATH"/policy*/cpuinfo_max_freq \
+                  "$CPUFREQ_PATH"/policy*/scaling_max_freq \
+                  /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq \
+                  /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq; do
+                  [ -r "$freq_file" ] || continue
+                  freq_value="$(cat "$freq_file" 2>/dev/null)"
+                  case "$freq_value" in ''|*[!0-9]*) continue ;; esac
+                  if [ "$freq_value" -gt 0 ]; then
+                    max_freq="$(format_frequency "$freq_value")"
+                    break
+                  fi
+                done
+
+                if [ -z "$max_freq" ]; then
+                  max_hz=0
+                  for opp_dir in \
+                    /sys/firmware/devicetree/base/opp-table-cpu \
+                    /sys/firmware/devicetree/base/opp-table; do
+                    [ -d "$opp_dir" ] || continue
+                    for opp_node in "$opp_dir"/opp-*; do
+                      [ -e "$opp_node" ] || continue
+                      opp_hz="${opp_node##*/opp-}"
+                      case "$opp_hz" in ''|*[!0-9]*) continue ;; esac
+                      [ "$opp_hz" -le "$max_hz" ] || max_hz="$opp_hz"
+                    done
+                  done
+                  if [ "$max_hz" -gt 0 ]; then
+                    max_freq="$(format_frequency "$max_hz")"
+                  fi
+                fi
+                [ -z "$max_freq" ] || cpu_freq="max $max_freq"
+              fi
+              ;;
+            *)
+              [ ! -r "$CPUFREQ_PATH/policy0/cpuinfo_cur_freq" ] || \
+                cpu_freq="$(format_frequency "$(cat "$CPUFREQ_PATH/policy0/cpuinfo_cur_freq" 2>/dev/null)")"
+              ;;
+          esac
+
+          cpu_temp=""
+          [ ! -r "$THERMAL_PATH/thermal_zone0/temp" ] || \
+            cpu_temp="$(awk '{ printf "%.1f°C", $0 / 1000 }' "$THERMAL_PATH/thermal_zone0/temp" 2>/dev/null)"
+
+          cpu_text="$cpu_arch x $cpu_cores"
+          [ -z "$cpu_freq" ] || cpu_text="$cpu_text ($cpu_freq)"
+          if [ -n "$cpu_temp" ]; then
+            if [ -n "$cpu_freq" ]; then
+              cpu_text="$cpu_text, $cpu_temp"
+            else
+              cpu_text="$cpu_text ($cpu_temp)"
+            fi
+          fi
+          printf '%s' "$cpu_text"
+          CPUI
+          chmod 0755 "$AUTOCORE_CPUINFO"
+          sh -n "$AUTOCORE_CPUINFO"
+          grep -q 'opp-table-cpu' "$AUTOCORE_CPUINFO" || {
+            echo "::error::R10 autocore CPU-info patch is missing the opp-table-cpu fallback."
+            exit 1
+          }
+          echo "Patched autocore /sbin/cpuinfo for RTL9617C: model, core count and live/max frequency"
+
+      - name: Update feeds; install required RTL9617C IPTV, Vantage and LuCI packages
         id: feeds
         if: steps.check.outputs.should_build == 'true'
         working-directory: /mnt/build_wrt/immortalwrt
@@ -433,7 +578,7 @@ jobs:
           LOG="$GITHUB_WORKSPACE/feeds-build.log"
           {
             # scripts/feeds 默认会递归拉取 rtl9617c feed 的全部子模块。
-            # 这里仅在本次构建工作区关闭自动递归，稍后按需初始化六个模块，
+            # 这里仅在本次构建工作区关闭自动递归，稍后按需初始化七个模块，
             # 以免下载 FTTR、FXS 等本设备不使用的源码。
             if ! grep -q 'git submodule update --init --recursive --depth 1' scripts/feeds; then
               echo "ERROR: scripts/feeds 的子模块更新逻辑与预期不符，停止以避免误拉取无关模块。"
@@ -513,7 +658,8 @@ jobs:
               rtl9617c-pe-offload \
               luci-app-rtl9617c-pe \
               luci-app-rtl9617c-qos-v2 \
-              rtl9617c-wfo
+              rtl9617c-wfo \
+              luci-app-rtl9617c-iptv-v2
 
             # 第一次 update 时模块目录尚未初始化；再次更新仅重建 feed 索引，
             # 子模块递归逻辑已关闭，因此不会拉取 FTTR/FXS。
@@ -521,7 +667,7 @@ jobs:
             ./scripts/feeds update rtl9617c
 
             echo "STEP: install only the RTL9617C packages used by PT1570-R10"
-            # 只安装已初始化的 PON / PE / QoS v2 / WFO feed 软件包；不安装整个 feed。
+            # 只安装已初始化的 PON / PE / QoS v2 / WFO / IPTV v2 feed 软件包；不安装整个 feed。
             # 全量 feeds install -a 会把无关应用（例如 fwknopd / luci-app-fwknopd）
             # 一并加入 Kconfig，当前上游存在递归依赖，导致 make defconfig 报错。
             ./scripts/feeds install -a -p rtl9617c
@@ -564,11 +710,12 @@ jobs:
             echo "STEP: install the selected general LuCI apps and their runtime packages"
             ./scripts/feeds install -p luci \
               luci-app-adguardhome luci-app-nlbwmon luci-app-upnp \
-              luci-app-ddns luci-app-wol luci-app-netdata
+              luci-app-https-dns-proxy luci-i18n-https-dns-proxy-zh-cn \
+              luci-app-wol luci-app-netdata
             ./scripts/feeds install -p packages \
               adguardhome nlbwmon miniupnpd-nftables \
-              ddns-scripts ddns-scripts-services etherwake netdata \
-              rpcd-mod-rrdns umdns
+              rtp2httpd msd_lite udpxy https-dns-proxy \
+              etherwake netdata rpcd-mod-rrdns umdns
 
             echo "STEP: install only the LuCI and Rust build dependencies"
             ./scripts/feeds install \
@@ -576,6 +723,42 @@ jobs:
               luci-proto-ppp luci-proto-ipv6 luci-app-firewall \
               luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn \
               rust
+
+            echo "STEP: verify IPTV v2 and HTTPS DNS Proxy source packages"
+            IPTV2_MAKEFILE="feeds/rtl9617c/luci-app-rtl9617c-iptv-v2/Makefile"
+            [[ -f "$IPTV2_MAKEFILE" ]] || { echo "ERROR: IPTV v2 子模块未正确初始化：$IPTV2_MAKEFILE"; exit 1; }
+            for package in rtp2httpd msd_lite udpxy https-dns-proxy; do
+              [[ -f "feeds/packages/net/$package/Makefile" ]] || {
+                echo "ERROR: IPTV/DoH 依赖包缺失：feeds/packages/net/$package/Makefile"
+                exit 1
+              }
+            done
+            [[ -f "feeds/luci/applications/luci-app-https-dns-proxy/Makefile" ]] || {
+              echo "ERROR: 缺少 luci-app-https-dns-proxy 源码。"
+              exit 1
+            }
+            grep -q '+rtp2httpd +msd_lite +udpxy' "$IPTV2_MAKEFILE" || {
+              echo "ERROR: IPTV v2 Makefile 的实际依赖与 workflow 预期不一致，请先复核上游变化。"
+              exit 1
+            }
+
+            # 保留 AdGuard Home 作为 LAN DNS 前端：HTTPS DNS Proxy 仅监听本机 5053/5054，
+            # 不默认强制重定向 LAN 设备的 53/853 端口，也不改写 dnsmasq 上游。
+            DNS_PROXY_CONFIG="feeds/packages/net/https-dns-proxy/files/etc/config/https-dns-proxy"
+            [[ -f "$DNS_PROXY_CONFIG" ]] || { echo "ERROR: HTTPS DNS Proxy 默认配置文件不存在。"; exit 1; }
+            python3 - "$DNS_PROXY_CONFIG" <<'PYDNS'
+          from pathlib import Path
+          import sys
+
+          path = Path(sys.argv[1])
+          content = path.read_text(encoding="utf-8")
+          old = "\toption force_dns '1'"
+          new = "\toption force_dns '0'"
+          if content.count(old) != 1:
+              raise SystemExit("HTTPS DNS Proxy 默认 force_dns 配置不符合预期，停止以避免误改")
+          path.write_text(content.replace(old, new, 1), encoding="utf-8")
+          print("HTTPS DNS Proxy 默认 force_dns=0；AdGuard Home 继续作为 LAN DNS 前端")
+          PYDNS
 
             # 归一化 LuCI/RPCD 脚本权限与换行，避免某些 feed 文件无法执行。
             chmod -R go-w feeds/luci feeds/packages 2>/dev/null || true
@@ -635,7 +818,8 @@ jobs:
           CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
           CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
 
-          # CPU 实时负载/频率 + SoC 温度与温度曲线（读取内核 sysfs/thermal）
+          # 系统概览 Architecture：autocore 提供 /sbin/cpuinfo 与 getCPUInfo ACL；Corestatus 提供实时负载/温度监控
+          CONFIG_PACKAGE_autocore=y
           CONFIG_PACKAGE_luci-app-corestatus=y
           CONFIG_PACKAGE_luci-i18n-corestatus-zh-cn=y
           CONFIG_PACKAGE_ucode=y
@@ -643,9 +827,14 @@ jobs:
 
           # RTL9617C IPTV v2：本地 IPTV 管理、HTTP 代理与组播转发选项
           CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2=y
-          CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_RTP2HTTPD=y
+          # 当前上游 v2 Makefile 没有 WITH_RTP2HTTPD 选项；rtp2httpd 是直接依赖包。
           CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_OMCPROXY=y
           CONFIG_PACKAGE_luci-i18n-rtl9617c-iptv-v2-zh-cn=y
+          CONFIG_PACKAGE_rtl9617c-iptv-m2u-joiner=y
+          CONFIG_PACKAGE_rtl9617c-iptv-msd=y
+          CONFIG_PACKAGE_rtp2httpd=y
+          CONFIG_PACKAGE_msd_lite=y
+          CONFIG_PACKAGE_udpxy=y
 
           # 通用 LuCI 应用（不包含 OpenClash）
           CONFIG_PACKAGE_luci-app-adguardhome=y
@@ -654,9 +843,10 @@ jobs:
           CONFIG_PACKAGE_nlbwmon=y
           CONFIG_PACKAGE_luci-app-upnp=y
           CONFIG_PACKAGE_miniupnpd-nftables=y
-          CONFIG_PACKAGE_luci-app-ddns=y
-          CONFIG_PACKAGE_ddns-scripts=y
-          CONFIG_PACKAGE_ddns-scripts-services=y
+          # HTTPS DNS Proxy：提供 LuCI 管理界面和本地 DoH 转发服务
+          CONFIG_PACKAGE_luci-app-https-dns-proxy=y
+          CONFIG_PACKAGE_luci-i18n-https-dns-proxy-zh-cn=y
+          CONFIG_PACKAGE_https-dns-proxy=y
           CONFIG_PACKAGE_luci-app-wol=y
           CONFIG_PACKAGE_etherwake=y
           CONFIG_PACKAGE_luci-app-netdata=y
@@ -702,6 +892,7 @@ jobs:
             CONFIG_PACKAGE_kmod-rtw89-8852ce
             CONFIG_PACKAGE_kmod-rtw89-8192xbe
             CONFIG_PACKAGE_luci-mod-status
+            CONFIG_PACKAGE_autocore
             CONFIG_PACKAGE_luci-app-rtl9617c-pon
             CONFIG_PACKAGE_luci-app-rtl9617c-pe
             CONFIG_PACKAGE_luci-app-rtl9617c-qos-v2
@@ -710,10 +901,19 @@ jobs:
             CONFIG_PACKAGE_ucode
             CONFIG_PACKAGE_ucode-mod-fs
             CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2
+            CONFIG_PACKAGE_luci-i18n-rtl9617c-iptv-v2-zh-cn
+            CONFIG_PACKAGE_rtl9617c-iptv-m2u-joiner
+            CONFIG_PACKAGE_rtl9617c-iptv-msd
+            CONFIG_PACKAGE_rtp2httpd
+            CONFIG_PACKAGE_msd_lite
+            CONFIG_PACKAGE_udpxy
+            CONFIG_PACKAGE_omcproxy
             CONFIG_PACKAGE_luci-app-adguardhome
             CONFIG_PACKAGE_luci-app-nlbwmon
             CONFIG_PACKAGE_luci-app-upnp
-            CONFIG_PACKAGE_luci-app-ddns
+            CONFIG_PACKAGE_luci-app-https-dns-proxy
+            CONFIG_PACKAGE_luci-i18n-https-dns-proxy-zh-cn
+            CONFIG_PACKAGE_https-dns-proxy
             CONFIG_PACKAGE_luci-app-wol
             CONFIG_PACKAGE_luci-app-netdata
             CONFIG_PACKAGE_rpcd-mod-rrdns
@@ -745,7 +945,7 @@ jobs:
             fi
           done
 
-          # 明确禁止把 FTTR、Tailscale、FXS 电话组件打进固件。
+          # 明确禁止 DDNS、FTTR、Tailscale、FXS 电话组件打进固件。
           FORBIDDEN=(
             CONFIG_PACKAGE_openwrt-fttr
             CONFIG_PACKAGE_luci-app-fttr
@@ -755,6 +955,9 @@ jobs:
             CONFIG_PACKAGE_luci-app-vantage-tailscale
             CONFIG_PACKAGE_luci-app-openclash
             CONFIG_PACKAGE_openclash
+            CONFIG_PACKAGE_luci-app-ddns
+            CONFIG_PACKAGE_ddns-scripts
+            CONFIG_PACKAGE_ddns-scripts-services
             CONFIG_PACKAGE_easytier
             CONFIG_PACKAGE_rtl9617c-fxs
             CONFIG_PACKAGE_luci-app-rtl9617c-fxs
@@ -768,7 +971,7 @@ jobs:
           done
 
           echo "R10 4GE 配置检查通过。"
-          grep -E '^(CONFIG_TARGET_rtl9617c|CONFIG_PACKAGE_(easytier|kmod-tun|luci-app-easytier|luci-i18n-easytier|luci-compat|unzip|rtl9617c|kmod-rtl9617c|kmod-rtw89|luci-app-rtl9617c|luci-i18n-rtl9617c|luci-app-corestatus|luci-i18n-corestatus|ucode|luci-theme-vantage|luci-app-vantage|luci-i18n-vantage|dropbear|luci-app-adguardhome|luci-app-nlbwmon|luci-app-upnp|luci-app-ddns|luci-app-wol|luci-app-netdata|rpcd-mod-rrdns|umdns))' .config | sort
+          grep -E '^(CONFIG_TARGET_rtl9617c|CONFIG_PACKAGE_(autocore|easytier|kmod-tun|luci-app-easytier|luci-i18n-easytier|luci-compat|unzip|rtl9617c|kmod-rtl9617c|kmod-rtw89|luci-app-rtl9617c|luci-i18n-rtl9617c|rtl9617c-iptv|rtp2httpd|msd_lite|udpxy|omcproxy|luci-app-corestatus|luci-i18n-corestatus|ucode|luci-theme-vantage|luci-app-vantage|luci-i18n-vantage|dropbear|luci-app-adguardhome|luci-app-nlbwmon|luci-app-upnp|luci-app-https-dns-proxy|luci-i18n-https-dns-proxy|https-dns-proxy|luci-app-wol|luci-app-netdata|rpcd-mod-rrdns|umdns))' .config | sort
 
       - name: Build firmware
         if: steps.check.outputs.should_build == 'true'
@@ -827,7 +1030,7 @@ jobs:
           # 确保固件清单里确实包含 Vantage 四个原生包及 CPU/温度监控包。
           MANIFEST="$(find "$IMAGE_DIR" -maxdepth 1 -type f -name '*.manifest' -print -quit)"
           if [[ -n "$MANIFEST" ]]; then
-            for package in luci-theme-vantage luci-app-vantage luci-app-vantage-traffic luci-app-vantage-aps luci-app-corestatus luci-i18n-vantage-aps-zh-cn luci-i18n-corestatus-zh-cn; do
+            for package in autocore luci-theme-vantage luci-app-vantage luci-app-vantage-traffic luci-app-vantage-aps luci-app-corestatus luci-i18n-vantage-aps-zh-cn luci-i18n-corestatus-zh-cn; do
               grep -q "^${package}[[:space:]]" "$MANIFEST" || {
                 echo "::error::固件 manifest 缺少必需软件包：$package"
                 exit 1
@@ -875,8 +1078,9 @@ jobs:
             echo "Corestatus package: ${CORESTATUS_VERSION}-r${CORESTATUS_PKG_RELEASE} (CPU load/frequency and thermal monitoring)"
             echo "Corestatus R10 compatibility: CPU OPP fallback recognizes the RTL9617C opp-table-cpu device-tree node"
             echo "Build time (UTC): $(date -u '+%Y-%m-%d %H:%M:%S')"
-            echo "Included: PON control, PE offload, Wi-Fi WFO, CPU load/frequency and SoC temperature monitor, PON/PE/QoS v2/DPI/IPTV v2 LuCI, AdGuard Home, EasyTier, nlbwmon, UPnP, DDNS, WoL, Netdata, Vantage theme/dashboard/traffic/APS"
-            echo "Excluded: Vantage Tailscale add-on, OpenClash, FTTR, RTL9617C FXS, factory data, EasyTier embedded Web Console"
+            echo "Included: PON control, PE offload, Wi-Fi WFO, autocore system-architecture CPU model/core-count/frequency display, Corestatus CPU load/frequency and SoC temperature monitor, PON/PE/QoS v2/DPI/IPTV v2 LuCI and runtime dependencies (rtp2httpd, msd_lite, udpxy), AdGuard Home, HTTPS DNS Proxy, EasyTier, nlbwmon, UPnP, WoL, Netdata, Vantage theme/dashboard/traffic/APS"
+            echo "Excluded: DDNS, Vantage Tailscale add-on, OpenClash, FTTR, RTL9617C FXS, factory data, EasyTier embedded Web Console"
+            echo "Legacy IPTV v1 menu: upstream menu condition hides it when IPTV v2 is installed; PON backend retained for compatibility"
             echo "PON mode/authentication: configure after flashing in the Web interface"
           } > "$OUT/BUILD-INFO.txt"
           echo "Collected firmware, Vantage and Corestatus packages:"
