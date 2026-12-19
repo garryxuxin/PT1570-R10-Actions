@@ -326,7 +326,7 @@ jobs:
           else:
               lines.append(easytier_line)
 
-          # Vantage：固定到最新正式 Release 对应的源码提交，原生编译四个包（含 APS）。
+          # Vantage：固定到最新正式 Release 对应的源码提交，原生编译五个包（含 APS 和 updater）。
           vantage_sha = os.environ.get('VANTAGE_SHA', '')
           vantage_tag = os.environ.get('VANTAGE_TAG', '')
           if not vantage_sha or not vantage_tag:
@@ -614,7 +614,7 @@ jobs:
             }
             VANTAGE_VERSION="${VANTAGE_TAG#v}"
             VANTAGE_PKG_RELEASE=""
-            for package in luci-theme-vantage luci-app-vantage luci-app-vantage-traffic luci-app-vantage-aps; do
+            for package in luci-theme-vantage luci-app-vantage luci-app-vantage-traffic luci-app-vantage-aps luci-app-vantage-updater; do
               MAKEFILE="feeds/vantage/$package/Makefile"
               [[ -f "$MAKEFILE" ]] || { echo "ERROR: 缺少 Vantage 包目录：$MAKEFILE"; exit 1; }
               PKG_VERSION="$(sed -n 's/^PKG_VERSION:=//p' "$MAKEFILE" | head -n 1)"
@@ -626,7 +626,7 @@ jobs:
               if [[ -z "$VANTAGE_PKG_RELEASE" ]]; then
                 VANTAGE_PKG_RELEASE="$PKG_RELEASE"
               elif [[ "$PKG_RELEASE" != "$VANTAGE_PKG_RELEASE" ]]; then
-                echo "ERROR: Vantage 四个包的 PKG_RELEASE 不一致。"
+                echo "ERROR: Vantage 五个包的 PKG_RELEASE 不一致。"
                 exit 1
               fi
             done
@@ -675,10 +675,10 @@ jobs:
             echo "STEP: install EasyTier core (no embedded web console) and LuCI app"
             ./scripts/feeds install -p easytier easytier-noweb luci-app-easytier
 
-            echo "STEP: install Vantage theme, dashboard, traffic and access-point add-ons"
+            echo "STEP: install Vantage theme, dashboard, traffic, AP and updater add-ons"
             ./scripts/feeds install -p vantage \
               luci-theme-vantage luci-app-vantage luci-app-vantage-traffic \
-              luci-app-vantage-aps
+              luci-app-vantage-aps luci-app-vantage-updater
 
             echo "STEP: verify the separately checked-out Corestatus source"
             ACTUAL_CORESTATUS_SHA="$(git -C package/luci-app-corestatus rev-parse HEAD)"
@@ -710,12 +710,10 @@ jobs:
             echo "STEP: install the selected general LuCI apps and their runtime packages"
             ./scripts/feeds install -p luci \
               luci-app-adguardhome luci-app-nlbwmon luci-app-upnp \
-              luci-app-https-dns-proxy luci-i18n-https-dns-proxy-zh-cn \
               luci-app-wol luci-app-netdata
             ./scripts/feeds install -p packages \
               adguardhome nlbwmon miniupnpd-nftables \
-              rtp2httpd msd_lite udpxy https-dns-proxy \
-              etherwake netdata rpcd-mod-rrdns umdns
+              udpxy etherwake netdata rpcd-mod-rrdns umdns
 
             echo "STEP: install only the LuCI and Rust build dependencies"
             ./scripts/feeds install \
@@ -724,41 +722,37 @@ jobs:
               luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn \
               rust
 
-            echo "STEP: verify IPTV v2 and HTTPS DNS Proxy source packages"
+            echo "STEP: verify IPTV v2 Makefile and its current conditional dependencies"
             IPTV2_MAKEFILE="feeds/rtl9617c/luci-app-rtl9617c-iptv-v2/Makefile"
             [[ -f "$IPTV2_MAKEFILE" ]] || { echo "ERROR: IPTV v2 子模块未正确初始化：$IPTV2_MAKEFILE"; exit 1; }
-            for package in rtp2httpd msd_lite udpxy https-dns-proxy; do
-              [[ -f "feeds/packages/net/$package/Makefile" ]] || {
-                echo "ERROR: IPTV/DoH 依赖包缺失：feeds/packages/net/$package/Makefile"
+
+            # IPTV v2 r5 改为 Kconfig 条件依赖。依赖包可能来自 RTL9617C
+            # feed（rtp2httpd/msd_lite）或标准 packages feed（udpxy）。
+            for package in rtp2httpd msd_lite udpxy; do
+              found=""
+              for candidate in "feeds/rtl9617c/net/$package/Makefile" "feeds/packages/net/$package/Makefile"; do
+                if [[ -f "$candidate" ]]; then found="$candidate"; break; fi
+              done
+              [[ -n "$found" ]] || {
+                echo "ERROR: IPTV v2 依赖包缺失：$package（检查过 feeds/rtl9617c/net 和 feeds/packages/net）"
+                exit 1
+              }
+              echo "IPTV dependency found: $package ($found)"
+            done
+
+            for dependency in \
+              '+rtl9617c-iptv-m2u-joiner' \
+              '+rtl9617c-iptv-msd' \
+              '+PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_RTP2HTTPD:rtp2httpd' \
+              '+PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_MSD_LITE:msd_lite' \
+              '+PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_UDPXY:udpxy' \
+              '+PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_OMCPROXY:omcproxy'; do
+              grep -Fq "$dependency" "$IPTV2_MAKEFILE" || {
+                echo "ERROR: IPTV v2 Makefile 缺少预期依赖声明：$dependency"
                 exit 1
               }
             done
-            [[ -f "feeds/luci/applications/luci-app-https-dns-proxy/Makefile" ]] || {
-              echo "ERROR: 缺少 luci-app-https-dns-proxy 源码。"
-              exit 1
-            }
-            grep -q '+rtp2httpd +msd_lite +udpxy' "$IPTV2_MAKEFILE" || {
-              echo "ERROR: IPTV v2 Makefile 的实际依赖与 workflow 预期不一致，请先复核上游变化。"
-              exit 1
-            }
-
-            # 保留 AdGuard Home 作为 LAN DNS 前端：HTTPS DNS Proxy 仅监听本机 5053/5054，
-            # 不默认强制重定向 LAN 设备的 53/853 端口，也不改写 dnsmasq 上游。
-            DNS_PROXY_CONFIG="feeds/packages/net/https-dns-proxy/files/etc/config/https-dns-proxy"
-            [[ -f "$DNS_PROXY_CONFIG" ]] || { echo "ERROR: HTTPS DNS Proxy 默认配置文件不存在。"; exit 1; }
-            python3 - "$DNS_PROXY_CONFIG" <<'PYDNS'
-          from pathlib import Path
-          import sys
-
-          path = Path(sys.argv[1])
-          content = path.read_text(encoding="utf-8")
-          old = "\toption force_dns '1'"
-          new = "\toption force_dns '0'"
-          if content.count(old) != 1:
-              raise SystemExit("HTTPS DNS Proxy 默认 force_dns 配置不符合预期，停止以避免误改")
-          path.write_text(content.replace(old, new, 1), encoding="utf-8")
-          print("HTTPS DNS Proxy 默认 force_dns=0；AdGuard Home 继续作为 LAN DNS 前端")
-          PYDNS
+            echo "IPTV v2 r5 conditional dependency checks passed."
 
             # 归一化 LuCI/RPCD 脚本权限与换行，避免某些 feed 文件无法执行。
             chmod -R go-w feeds/luci feeds/packages 2>/dev/null || true
@@ -827,8 +821,11 @@ jobs:
 
           # RTL9617C IPTV v2：本地 IPTV 管理、HTTP 代理与组播转发选项
           CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2=y
-          # 当前上游 v2 Makefile 没有 WITH_RTP2HTTPD 选项；rtp2httpd 是直接依赖包。
+          # IPTV v2 r5：明确启用三个可选代理后端及硬件组播代理。
           CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_OMCPROXY=y
+          CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_RTP2HTTPD=y
+          CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_MSD_LITE=y
+          CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_UDPXY=y
           CONFIG_PACKAGE_luci-i18n-rtl9617c-iptv-v2-zh-cn=y
           CONFIG_PACKAGE_rtl9617c-iptv-m2u-joiner=y
           CONFIG_PACKAGE_rtl9617c-iptv-msd=y
@@ -843,10 +840,6 @@ jobs:
           CONFIG_PACKAGE_nlbwmon=y
           CONFIG_PACKAGE_luci-app-upnp=y
           CONFIG_PACKAGE_miniupnpd-nftables=y
-          # HTTPS DNS Proxy：提供 LuCI 管理界面和本地 DoH 转发服务
-          CONFIG_PACKAGE_luci-app-https-dns-proxy=y
-          CONFIG_PACKAGE_luci-i18n-https-dns-proxy-zh-cn=y
-          CONFIG_PACKAGE_https-dns-proxy=y
           CONFIG_PACKAGE_luci-app-wol=y
           CONFIG_PACKAGE_etherwake=y
           CONFIG_PACKAGE_luci-app-netdata=y
@@ -854,15 +847,18 @@ jobs:
           CONFIG_PACKAGE_rpcd-mod-rrdns=y
           CONFIG_PACKAGE_umdns=y
 
-          # Vantage 1.3.x：主题、仪表盘、按设备流量和远端 AP 汇总插件及中文翻译
+          # Vantage 1.4.x：主题、仪表盘、按设备流量、远端 AP 汇总及软件包更新器
           CONFIG_PACKAGE_luci-theme-vantage=y
           CONFIG_PACKAGE_luci-app-vantage=y
           CONFIG_PACKAGE_luci-app-vantage-traffic=y
           CONFIG_PACKAGE_luci-app-vantage-aps=y
-          CONFIG_PACKAGE_luci-i18n-vantage-zh-cn=y
-          CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn=y
-          CONFIG_PACKAGE_luci-i18n-vantage-traffic-zh-cn=y
-          CONFIG_PACKAGE_luci-i18n-vantage-aps-zh-cn=y
+          CONFIG_PACKAGE_luci-app-vantage-updater=y
+          # 明确关闭 Vantage 中文语言包；其他 LuCI/Corestatus/EasyTier 中文包仍保留。
+          # CONFIG_PACKAGE_luci-i18n-vantage-zh-cn is not set
+          # CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn is not set
+          # CONFIG_PACKAGE_luci-i18n-vantage-traffic-zh-cn is not set
+          # CONFIG_PACKAGE_luci-i18n-vantage-aps-zh-cn is not set
+          # CONFIG_PACKAGE_luci-i18n-vantage-updater-zh-cn is not set
           CONFIG_PACKAGE_kmod-nf-conntrack=y
           CONFIG_PACKAGE_dropbear=y
           CONFIG_DROPBEAR_DBCLIENT=y
@@ -902,6 +898,10 @@ jobs:
             CONFIG_PACKAGE_ucode-mod-fs
             CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2
             CONFIG_PACKAGE_luci-i18n-rtl9617c-iptv-v2-zh-cn
+            CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_OMCPROXY
+            CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_RTP2HTTPD
+            CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_MSD_LITE
+            CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_UDPXY
             CONFIG_PACKAGE_rtl9617c-iptv-m2u-joiner
             CONFIG_PACKAGE_rtl9617c-iptv-msd
             CONFIG_PACKAGE_rtp2httpd
@@ -911,9 +911,6 @@ jobs:
             CONFIG_PACKAGE_luci-app-adguardhome
             CONFIG_PACKAGE_luci-app-nlbwmon
             CONFIG_PACKAGE_luci-app-upnp
-            CONFIG_PACKAGE_luci-app-https-dns-proxy
-            CONFIG_PACKAGE_luci-i18n-https-dns-proxy-zh-cn
-            CONFIG_PACKAGE_https-dns-proxy
             CONFIG_PACKAGE_luci-app-wol
             CONFIG_PACKAGE_luci-app-netdata
             CONFIG_PACKAGE_rpcd-mod-rrdns
@@ -922,10 +919,7 @@ jobs:
             CONFIG_PACKAGE_luci-app-vantage
             CONFIG_PACKAGE_luci-app-vantage-traffic
             CONFIG_PACKAGE_luci-app-vantage-aps
-            CONFIG_PACKAGE_luci-i18n-vantage-zh-cn
-            CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn
-            CONFIG_PACKAGE_luci-i18n-vantage-traffic-zh-cn
-            CONFIG_PACKAGE_luci-i18n-vantage-aps-zh-cn
+            CONFIG_PACKAGE_luci-app-vantage-updater
             CONFIG_PACKAGE_dropbear
             CONFIG_DROPBEAR_DBCLIENT
             CONFIG_DROPBEAR_ED25519
@@ -955,6 +949,14 @@ jobs:
             CONFIG_PACKAGE_luci-app-vantage-tailscale
             CONFIG_PACKAGE_luci-app-openclash
             CONFIG_PACKAGE_openclash
+            CONFIG_PACKAGE_luci-app-https-dns-proxy
+            CONFIG_PACKAGE_luci-i18n-https-dns-proxy-zh-cn
+            CONFIG_PACKAGE_https-dns-proxy
+            CONFIG_PACKAGE_luci-i18n-vantage-zh-cn
+            CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn
+            CONFIG_PACKAGE_luci-i18n-vantage-traffic-zh-cn
+            CONFIG_PACKAGE_luci-i18n-vantage-aps-zh-cn
+            CONFIG_PACKAGE_luci-i18n-vantage-updater-zh-cn
             CONFIG_PACKAGE_luci-app-ddns
             CONFIG_PACKAGE_ddns-scripts
             CONFIG_PACKAGE_ddns-scripts-services
@@ -970,8 +972,24 @@ jobs:
             fi
           done
 
+          # 这些隐藏翻译子包由 LuCI 自动从各 Vantage 包的 po/zh_Hans 生成。
+          # 除了不进入固件，也不允许它们以模块形式被选中构建。
+          VANTAGE_I18N_FORBIDDEN=(
+            CONFIG_PACKAGE_luci-i18n-vantage-zh-cn
+            CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn
+            CONFIG_PACKAGE_luci-i18n-vantage-traffic-zh-cn
+            CONFIG_PACKAGE_luci-i18n-vantage-aps-zh-cn
+            CONFIG_PACKAGE_luci-i18n-vantage-updater-zh-cn
+          )
+          for symbol in "${VANTAGE_I18N_FORBIDDEN[@]}"; do
+            if grep -Eq "^${symbol}=[ym]$" .config; then
+              echo "::error::Vantage 中文翻译包仍被选中（y/m）：${symbol}"
+              exit 1
+            fi
+          done
+
           echo "R10 4GE 配置检查通过。"
-          grep -E '^(CONFIG_TARGET_rtl9617c|CONFIG_PACKAGE_(autocore|easytier|kmod-tun|luci-app-easytier|luci-i18n-easytier|luci-compat|unzip|rtl9617c|kmod-rtl9617c|kmod-rtw89|luci-app-rtl9617c|luci-i18n-rtl9617c|rtl9617c-iptv|rtp2httpd|msd_lite|udpxy|omcproxy|luci-app-corestatus|luci-i18n-corestatus|ucode|luci-theme-vantage|luci-app-vantage|luci-i18n-vantage|dropbear|luci-app-adguardhome|luci-app-nlbwmon|luci-app-upnp|luci-app-https-dns-proxy|luci-i18n-https-dns-proxy|https-dns-proxy|luci-app-wol|luci-app-netdata|rpcd-mod-rrdns|umdns))' .config | sort
+          grep -E '^(CONFIG_TARGET_rtl9617c|CONFIG_PACKAGE_(autocore|easytier|kmod-tun|luci-app-easytier|luci-i18n-easytier|luci-compat|unzip|rtl9617c|kmod-rtl9617c|kmod-rtw89|luci-app-rtl9617c|luci-i18n-rtl9617c|rtl9617c-iptv|rtp2httpd|msd_lite|udpxy|omcproxy|luci-app-corestatus|luci-i18n-corestatus|ucode|luci-theme-vantage|luci-app-vantage|luci-app-vantage-updater|dropbear|luci-app-adguardhome|luci-app-nlbwmon|luci-app-upnp|luci-app-wol|luci-app-netdata|rpcd-mod-rrdns|umdns))' .config | sort
 
       - name: Build firmware
         if: steps.check.outputs.should_build == 'true'
@@ -1027,22 +1045,35 @@ jobs:
 
           cp "${SYSUPGRADE[@]}" "${RECOVERY[@]}" "$OUT/"
 
-          # 确保固件清单里确实包含 Vantage 四个原生包及 CPU/温度监控包。
+          # 确保固件清单里确实包含 Vantage 五个原生包及 CPU/温度监控包。
           MANIFEST="$(find "$IMAGE_DIR" -maxdepth 1 -type f -name '*.manifest' -print -quit)"
           if [[ -n "$MANIFEST" ]]; then
-            for package in autocore luci-theme-vantage luci-app-vantage luci-app-vantage-traffic luci-app-vantage-aps luci-app-corestatus luci-i18n-vantage-aps-zh-cn luci-i18n-corestatus-zh-cn; do
+            for package in autocore luci-theme-vantage luci-app-vantage luci-app-vantage-traffic luci-app-vantage-aps luci-app-vantage-updater luci-app-corestatus luci-i18n-corestatus-zh-cn; do
               grep -q "^${package}[[:space:]]" "$MANIFEST" || {
                 echo "::error::固件 manifest 缺少必需软件包：$package"
                 exit 1
               }
             done
+            # Vantage 五个组件均带有 zh_Hans PO；全局 LuCI 中文开关会
+            # 默认选中自动生成的翻译子包，因此这里逐一确认它们没有进入固件。
+            for package in \
+              luci-i18n-vantage-zh-cn \
+              luci-i18n-vantage-theme-zh-cn \
+              luci-i18n-vantage-traffic-zh-cn \
+              luci-i18n-vantage-aps-zh-cn \
+              luci-i18n-vantage-updater-zh-cn; do
+              if grep -q "^${package}[[:space:]]" "$MANIFEST"; then
+                echo "::error::固件 manifest 意外包含 Vantage 中文语言包：$package"
+                exit 1
+              fi
+            done
           else
             echo "::warning::上游没有生成 .manifest 文件；使用 .config 检查和单独 APK 产物进行校验。"
           fi
 
-          # 单独收集四个 Vantage APK，包含无线光猫的 AP 汇总插件。
+          # 单独收集五个 Vantage APK，包含远端 AP 汇总和软件包更新器。
           mkdir -p "$OUT/vantage-packages"
-          for package in luci-theme-vantage luci-app-vantage luci-app-vantage-traffic luci-app-vantage-aps; do
+          for package in luci-theme-vantage luci-app-vantage luci-app-vantage-traffic luci-app-vantage-aps luci-app-vantage-updater; do
             mapfile -t PACKAGE_FILES < <(find bin/packages -type f -name "${package}-${VANTAGE_VERSION}-r${VANTAGE_PKG_RELEASE}.apk" -print)
             if (( ${#PACKAGE_FILES[@]} == 0 )); then
               echo "::error::未找到原生编译生成的指定版本 APK：${package}-${VANTAGE_VERSION}-r${VANTAGE_PKG_RELEASE}.apk"
@@ -1072,18 +1103,19 @@ jobs:
             echo "EasyTier version: $EASYTIER_VERSION"
             echo "Vantage stable Release: $VANTAGE_TAG"
             echo "Vantage source commit: $VANTAGE_SHA"
-            echo "Vantage packages: ${VANTAGE_VERSION}-r${VANTAGE_PKG_RELEASE} (theme, dashboard, traffic, APS)"
+            echo "Vantage packages: ${VANTAGE_VERSION}-r${VANTAGE_PKG_RELEASE} (theme, dashboard, traffic, APS, updater)"
             echo "Corestatus stable Release: $CORESTATUS_TAG"
             echo "Corestatus source commit: $CORESTATUS_SHA"
             echo "Corestatus package: ${CORESTATUS_VERSION}-r${CORESTATUS_PKG_RELEASE} (CPU load/frequency and thermal monitoring)"
             echo "Corestatus R10 compatibility: CPU OPP fallback recognizes the RTL9617C opp-table-cpu device-tree node"
             echo "Build time (UTC): $(date -u '+%Y-%m-%d %H:%M:%S')"
-            echo "Included: PON control, PE offload, Wi-Fi WFO, autocore system-architecture CPU model/core-count/frequency display, Corestatus CPU load/frequency and SoC temperature monitor, PON/PE/QoS v2/DPI/IPTV v2 LuCI and runtime dependencies (rtp2httpd, msd_lite, udpxy), AdGuard Home, HTTPS DNS Proxy, EasyTier, nlbwmon, UPnP, WoL, Netdata, Vantage theme/dashboard/traffic/APS"
-            echo "Excluded: DDNS, Vantage Tailscale add-on, OpenClash, FTTR, RTL9617C FXS, factory data, EasyTier embedded Web Console"
+            echo "Included: PON control, PE offload, Wi-Fi WFO, autocore system-architecture CPU model/core-count/frequency display, Corestatus CPU load/frequency and SoC temperature monitor, PON/PE/QoS v2/DPI/IPTV v2 LuCI and runtime dependencies (rtp2httpd, msd_lite, udpxy), AdGuard Home, EasyTier, nlbwmon, UPnP, WoL, Netdata, Vantage theme/dashboard/traffic/APS/updater"
+            echo "Vantage updater: included; configure the signed Vantage package repository before checking/upgrading packages"
+            echo "Excluded: DDNS, Vantage Tailscale add-on, OpenClash, FTTR, RTL9617C FXS, HTTPS DNS Proxy, Vantage Chinese translations, factory data, EasyTier embedded Web Console"
             echo "Legacy IPTV v1 menu: upstream menu condition hides it when IPTV v2 is installed; PON backend retained for compatibility"
             echo "PON mode/authentication: configure after flashing in the Web interface"
           } > "$OUT/BUILD-INFO.txt"
-          echo "Collected firmware, Vantage and Corestatus packages:"
+          echo "Collected firmware, five Vantage packages and Corestatus package:"
           ls -lh "$OUT"
           ls -lh "$OUT/vantage-packages"
 
