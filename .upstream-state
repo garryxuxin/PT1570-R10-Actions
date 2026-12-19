@@ -1,4 +1,4 @@
-main_sha=1c2d2edb4a7def3a1f161c572daeab02048706ea
+main_sha=83001fb01da2de1172306b55aa42953a5bf532c1
 feed_sha=95d1d56970425b2c183fac651ab393f460aa85df
 easytier_sha=bbe6b84f7270813c49ab9a8d0a6d69cfd86a8f74
 easytier_tag=v2.6.4
@@ -9,4 +9,4 @@ corestatus_sha=fb9de6159b0a31c052800c5b99fa830f039ff7c6
 corestatus_tag=v1.0.5
 corestatus_version=1.0.5
 easytier_version=2.6.4
-checked_at=1797666051
+checked_at=1797710914
