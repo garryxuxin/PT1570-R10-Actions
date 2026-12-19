@@ -675,6 +675,32 @@ jobs:
             echo "STEP: install EasyTier core (no embedded web console) and LuCI app"
             ./scripts/feeds install -p easytier easytier-noweb luci-app-easytier
 
+            # LuCI 的 luci.mk 会按每个包 po/ 下实际存在的语言目录生成翻译子包。
+            # CONFIG_LUCI_LANG_zh_Hans=y 是为了其他 LuCI 中文界面而保留，
+            # 因此只移除 Vantage 五个包各自的 zh_Hans PO 目录，防止 Kconfig
+            # 自动生成并默认启用 luci-i18n-vantage*-zh-cn。
+            echo "STEP: exclude only Vantage Simplified-Chinese translation sources"
+            VANTAGE_PACKAGES=(
+              luci-theme-vantage
+              luci-app-vantage
+              luci-app-vantage-traffic
+              luci-app-vantage-aps
+              luci-app-vantage-updater
+            )
+            for package in "${VANTAGE_PACKAGES[@]}"; do
+              PO_DIR="feeds/vantage/$package/po/zh_Hans"
+              if [[ -d "$PO_DIR" ]]; then
+                rm -rf -- "$PO_DIR"
+              fi
+              if [[ -e "$PO_DIR" ]]; then
+                echo "ERROR: 无法排除 Vantage 中文翻译目录：$PO_DIR"
+                exit 1
+              fi
+              echo "Excluded Vantage zh_Hans source: $package"
+            done
+            # 重新生成 Vantage feed 索引（-i 只重建索引，不会 git pull 恢复 PO 目录）。
+            ./scripts/feeds update -i vantage
+
             echo "STEP: install Vantage theme, dashboard, traffic, AP and updater add-ons"
             ./scripts/feeds install -p vantage \
               luci-theme-vantage luci-app-vantage luci-app-vantage-traffic \
@@ -853,12 +879,8 @@ jobs:
           CONFIG_PACKAGE_luci-app-vantage-traffic=y
           CONFIG_PACKAGE_luci-app-vantage-aps=y
           CONFIG_PACKAGE_luci-app-vantage-updater=y
-          # 明确关闭 Vantage 中文语言包；其他 LuCI/Corestatus/EasyTier 中文包仍保留。
-          # CONFIG_PACKAGE_luci-i18n-vantage-zh-cn is not set
-          # CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn is not set
-          # CONFIG_PACKAGE_luci-i18n-vantage-traffic-zh-cn is not set
-          # CONFIG_PACKAGE_luci-i18n-vantage-aps-zh-cn is not set
-          # CONFIG_PACKAGE_luci-i18n-vantage-updater-zh-cn is not set
+          # Vantage 的 zh_Hans PO 目录已在 feeds 阶段移除，因此不会生成中文翻译子包。
+          # 全局 CONFIG_LUCI_LANG_zh_Hans 继续开启，其他应用的中文翻译不受影响。
           CONFIG_PACKAGE_kmod-nf-conntrack=y
           CONFIG_PACKAGE_dropbear=y
           CONFIG_DROPBEAR_DBCLIENT=y
