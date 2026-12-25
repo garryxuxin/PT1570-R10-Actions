@@ -1,5 +1,5 @@
-main_sha=b0799c530cd6245be4fea8246216867e811e4f0a
-feed_sha=12718cba02cac73412a1f0b9fe6e06e2ef46c044
+main_sha=58c68ca206d70abee37ed1b0da16926f027a2ff4
+feed_sha=588559584bd09b7f218dc72c30e1f0dde4c6e925
 easytier_sha=bbe6b84f7270813c49ab9a8d0a6d69cfd86a8f74
 easytier_tag=v2.6.4
 vantage_sha=94995f023d6551c921c34f977f588779fd4d7dde
@@ -9,4 +9,4 @@ corestatus_sha=fb9de6159b0a31c052800c5b99fa830f039ff7c6
 corestatus_tag=v1.0.5
 corestatus_version=1.0.5
 easytier_version=2.6.4
-checked_at=1798147436
+checked_at=1798233481
